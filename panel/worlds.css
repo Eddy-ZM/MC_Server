@@ -7,17 +7,18 @@
 #world-state{padding:10px 12px;background:#f3f5ee;border-radius:8px}
 .world-toolbar{display:flex;justify-content:flex-end;margin:12px 0}
 #world-refresh{font-size:14px;padding:8px 14px}
-#world-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-.world-card{min-width:0;padding:18px;border:1px solid #d4dfd1;border-radius:10px;overflow-wrap:anywhere}
-.world-card.is-current{border-color:#3b7051;background:#f6f9f4}
-.world-card h3{margin:0 0 8px;font-size:17px;line-height:1.45}
-.world-meta{font-size:13px;color:#61705e;margin:0 0 16px}
-.world-player-label{font-size:14px;margin:0 0 7px;font-weight:600}
-.world-players{font-size:14px;padding-left:20px;margin:0 0 16px;max-height:160px;overflow:auto;line-height:1.7}
-.world-card button{width:100%;font-size:14px;padding:10px}
+#world-list{display:flex;flex-direction:column;border-top:1px solid #d4dfd1}
+.world-card{display:grid;grid-template-columns:minmax(140px,1fr) minmax(0,1.6fr) 132px;grid-template-areas:"title count action" "state players action";align-items:center;gap:4px 16px;min-width:0;padding:12px 10px;border:0;border-left:3px solid transparent;border-bottom:1px solid #d4dfd1;border-radius:0;overflow-wrap:anywhere}
+.world-card.is-current{border-left-color:#3b7051;background:#f6f9f4}
+.world-card h3{grid-area:title;min-width:0;margin:0;font-size:15px;line-height:1.5}
+.world-meta{grid-area:state;font-size:12px;color:#61705e;margin:0;line-height:1.6}
+.world-player-label{grid-area:count;font-size:12px;margin:0;font-weight:600}
+.world-players{grid-area:players;display:flex;flex-wrap:wrap;align-content:flex-start;gap:0 8px;min-width:0;font-size:13px;list-style:none;padding:0;margin:0;max-height:52px;overflow:auto;line-height:1.7}
+.world-players li{min-width:0;max-width:100%}
+.world-card button{grid-area:action;align-self:center;width:100%;font-size:13px;padding:9px 10px;line-height:1.5}
 #world-form{margin-top:24px;padding-top:20px;border-top:1px solid #d4dfd1}
 #world-form h3{font-size:18px;margin:0 0 14px}
 #world-form input,#world-form select{box-sizing:border-box;width:100%;max-width:100%;padding:10px;border:1px solid #aebdae;border-radius:8px;background:#fff;color:#20312a;font:inherit;margin:6px 0 14px}
 #world-form label{font-size:14px;margin:0}
 #world-create{font-size:16px}
-@media(max-width:600px){#world-dialog{width:calc(100vw - 20px);max-width:calc(100vw - 20px);max-height:calc(100dvh - 20px);padding:18px}#world-list{grid-template-columns:1fr}.world-header h2{font-size:19px}.world-header{gap:10px}.world-card{padding:15px}}
+@media(max-width:600px){#world-dialog{width:calc(100vw - 20px);max-width:calc(100vw - 20px);max-height:calc(100dvh - 20px);padding:18px}.world-header h2{font-size:19px}.world-header{gap:10px}.world-card{grid-template-columns:minmax(0,1fr) 94px;grid-template-areas:"title action" "state action" "count action" "players action";gap:3px 10px;padding:10px 7px}.world-card h3{font-size:14px}.world-players{max-height:64px;font-size:12px}.world-card button{font-size:12px;padding:8px}}
