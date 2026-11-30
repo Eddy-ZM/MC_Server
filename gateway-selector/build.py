@@ -31,15 +31,20 @@ body=b'{"uuid":"12345678-1234-4234-8234-123456789abc","name":"ExamplePlayer"}'
 canonical='POST\n/api/gateway-control/example/catalog\n1800000000\n'+('b'*32)+'\n'+hashlib.sha256(body).hexdigest()
 expected=hmac.new(('a'*64).encode(),canonical.encode(),'sha256').hexdigest()
 subprocess.run([str(java),'-classpath',os.pathsep.join([str(classes),artifact['path']]),'dev.ziwenmu.worldselector.ProtocolSelfTest',expected],check=True)
-metadata={'id':'world-selector','name':'Minecraft World Selector','version':'1.0.0','authors':['Ziwen Mu'],
+subprocess.run([str(java),'-classpath',os.pathsep.join([str(classes),artifact['path']]),'dev.ziwenmu.worldselector.LoopbackRelaySelfTest'],check=True)
+subprocess.run([str(java),'-classpath',os.pathsep.join([str(classes),artifact['path']]),'dev.ziwenmu.worldselector.PrejoinSelfTest'],check=True)
+subprocess.run([str(java),'-classpath',os.pathsep.join([str(classes),artifact['path']]),'dev.ziwenmu.worldselector.PrejoinPacketSelfTest'],check=True)
+features=['loopback_relay','prejoin_selection']
+metadata={'id':'world-selector','name':'Minecraft World Selector','version':'1.1.0','authors':['Ziwen Mu'],
           'main':'dev.ziwenmu.worldselector.WorldSelector','description':'Authenticated same-pack world selection'}
 args.output.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(args.output,'w',compression=zipfile.ZIP_DEFLATED) as archive:
     archive.writestr(zipfile.ZipInfo('velocity-plugin.json',(1980,1,1,0,0,0)),json.dumps(metadata).encode())
     for file in sorted(classes.rglob('*.class')):
-        if 'ProtocolSelfTest' in file.name:continue
+        if 'SelfTest' in file.name:continue
         info=zipfile.ZipInfo(file.relative_to(classes).as_posix(),(1980,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED
         archive.writestr(info,file.read_bytes())
 digest=hashlib.sha256(args.output.read_bytes()).hexdigest()
-args.output.with_suffix('.json').write_text(json.dumps({'schema':1,'protocol':1,'version':'1.0.0','sha256':digest,'java_major':21},indent=2),'utf-8')
+args.output.with_suffix('.json').write_text(json.dumps({'schema':1,'protocol':1,'version':'1.1.0','sha256':digest,'java_major':21,
+            'features':features,'prejoin_selection':True},indent=2),'utf-8')
 print(json.dumps({'artifact':str(args.output),'sha256':digest,'java_major':21,'game_processes_started':0}))

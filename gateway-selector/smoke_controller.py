@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ if panel_dir is None:raise SystemExit('Trusted gateway_components.py is missing'
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--java-home',type=Path,default=Path(os.environ['JAVA_HOME']) if os.environ.get('JAVA_HOME') else None)
 parser.add_argument('--openssl',default=shutil.which('openssl'),help='Trusted OpenSSL executable for a temporary certificate')
+parser.add_argument('--prejoin',action='store_true',help='Verify empty fallback order and no forced-host lobby route')
 args=parser.parse_args()
 java=args.java_home/'bin'/('java.exe' if os.name=='nt' else 'java') if args.java_home else shutil.which('java')
 if not java or not Path(java).is_file():raise SystemExit('Supply --java-home with a trusted JDK 21')
@@ -62,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='controller-',dir=parent) as temporary:
     shutil.copy2(panel_dir/'gateway-selector.jar',stage/'plugins/gateway-selector.jar')
     (plugin/'config.json').write_text(json.dumps({'schema':1,'group_id':'example','endpoint_base':'https://127.0.0.1:'+str(server.server_port),
             'shared_secret':secret,'certificate_path':str(certificate),'lobby_server':'lobby',
-            'request_timeout_seconds':5,'start_timeout_seconds':30}),'utf-8')
+            'request_timeout_seconds':5,'start_timeout_seconds':30,'prejoin_enabled':bool(args.prejoin)}),'utf-8')
     (stage/'forwarding.secret').write_text('b'*64,'ascii')
     (stage/'velocity.toml').write_text('''config-version="2.7"
 bind="127.0.0.1:'''+str(proxy_port)+'''"
@@ -75,9 +77,9 @@ forwarding-secret-file="forwarding.secret"
 announce-forge=true
 [servers]
 lobby="127.0.0.1:9"
-try=["lobby"]
+'''+('try=[]' if args.prejoin else 'try=["lobby"]')+'''
 [forced-hosts]
-"127.0.0.1"=["lobby"]
+'''+('' if args.prejoin else '"127.0.0.1"=["lobby"]')+'''
 [advanced]
 bungee-plugin-message-channel=false
 ''','utf-8')
@@ -91,6 +93,29 @@ bungee-plugin-message-channel=false
             while 'Listening on' not in log.read_text('utf-8',errors='replace') and time.monotonic()<deadline:time.sleep(.1)
             assert 'Listening on' in log.read_text('utf-8',errors='replace')
             assert calls[0]=={'players':[]},calls
+            def varint(value):
+                raw=bytearray()
+                while True:
+                    byte=value&127;value>>=7;raw.append(byte|(128 if value else 0))
+                    if not value:return bytes(raw)
+            def read_varint(stream):
+                value=0
+                for index in range(5):
+                    raw=stream.read(1)
+                    if not raw:raise AssertionError('Temporary status connection ended early')
+                    byte=raw[0];value|=(byte&127)<<(7*index)
+                    if not byte&128:return value
+                raise AssertionError('Temporary status response varint too long')
+            with socket.create_connection(('127.0.0.1',proxy_port),timeout=5) as status:
+                host=b'127.0.0.1'
+                handshake=b'\0'+varint(763)+varint(len(host))+host+struct.pack('>H',proxy_port)+b'\1'
+                status.sendall(varint(len(handshake))+handshake+b'\1\0')
+                with status.makefile('rb') as response:
+                    size=read_varint(response);assert 0<size<1024**2
+                    assert read_varint(response)==0
+                    length=read_varint(response);assert 0<length<1024**2
+                    data=json.loads(response.read(length))
+                    assert {'version','players','description'}<=set(data)
             stop_proxy.set();process.wait(timeout=15)
             assert process.returncode==0,process.returncode
         finally:
@@ -101,4 +126,5 @@ bungee-plugin-message-channel=false
     assert 'World selector initialized' in log.read_text('utf-8',errors='replace')
     print(json.dumps({'pinned_tls':True,'hmac_verified_requests':len(calls),'nonce_reuse':False,
                      'graceful_stop_from_signed_controller':True,'game_backends_started':0,
+                     'prejoin_no_lobby_fallback':bool(args.prejoin),'status_query_verified':True,
                      'production_requests':0,'original_ports_used':0,'log':str(log)}))

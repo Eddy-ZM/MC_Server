@@ -4,7 +4,7 @@
   if (!dialog) return;
   const idPattern = /^[a-z0-9-]{1,40}$/;
   const labels = {unprepared:'尚未准备',checking:'正在检查适配',preparing:'正在准备组件和存档副本',
-    prepared:'组件已准备',enabled:'入口已启用，等待启动',starting:'大厅正在启动',running:'入口运行中',stopping:'正在保存并关闭入口',
+    prepared:'组件已准备',enabled:'入口已启用，等待启动',starting:'存档入口正在启动',running:'入口运行中',stopping:'正在保存并关闭入口',
     blocked:'暂时无法启用此入口',failed:'入口准备未完成'};
   const names = {check:'检查适配',prepare:'准备组件和副本',enable:'启用入口',disable:'停用入口',remove:'备份并移除入口'};
   const actions = Object.keys(names);

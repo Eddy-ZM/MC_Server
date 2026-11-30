@@ -33,7 +33,7 @@ function environment(){
  env.submit=()=>env.$('world-form').onsubmit({preventDefault(){}});
  env.switch=(index=1)=>env.$('world-list').children[index].children.at(-1).onclick();
  env.text=()=>{const read=e=>e.textContent+' '+e.children.map(read).join(' ');return read(env.$('world-list'));};
- env.expire=()=>{for(const[id,timer]of timers){assert.equal(timer.ms,3000);timers.delete(id);timer.callback();}};
+ env.expire=()=>{for(const[id,timer]of timers){assert.equal(timer.ms,5000);timers.delete(id);timer.callback();}};
  return env;
 }
 module.exports={environment,world,settle,deferred};

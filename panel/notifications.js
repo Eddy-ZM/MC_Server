@@ -69,7 +69,7 @@
     const current = generation;
     timer = window.setTimeout(function () {
       if (generation === current) clear();
-    }, 3000);
+    }, 5000);
   }
 
   function forget(key) {

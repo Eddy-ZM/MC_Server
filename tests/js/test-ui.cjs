@@ -495,7 +495,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.equal(env.get("cards.get('first').shutdownInfo.hidden"),true);
     assert.equal(env.$('notice-banner').hidden,true);
   });
-  await test('observed shutdown completion shows one three-second banner then disappears without replay',async()=>{
+  await test('observed shutdown completion shows one five-second banner then disappears without replay',async()=>{
     const env=makeEnvironment();await settle();const deadline=Date.now()/1000+60;
     env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};
     await env.context.refreshStatus();
@@ -503,7 +503,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.context.refreshStatus();
     assert.equal(env.$('notice-banner').hidden,false);
     assert.ok(env.$('notice-text').textContent.includes('First Server')&&env.$('notice-text').textContent.includes('服务器已保存并关闭'));
-    const timers=[...env.timers.values()].filter(item=>item.milliseconds===3000);
+    const timers=[...env.timers.values()].filter(item=>item.milliseconds===5000);
     assert.equal(timers.length,1);timers[0].callback();
     assert.equal(env.$('notice-banner').hidden,true);
     await env.context.refreshStatus();await env.context.refreshStatus();
@@ -594,7 +594,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.equal(env.get("cards.get('first').start.disabled"),true);
     assert.equal(env.get("cards.get('first').stop.textContent"),'正在关服…');
   });
-  await test('online-player policy uses an exact three-second banner without scheduling or retrying', async () => {
+  await test('online-player policy uses an exact five-second banner without scheduling or retrying', async () => {
     const env=makeEnvironment(); await settle();
     env.servers[0].can_stop=true; env.servers[0].can_start=false; await env.context.refreshStatus();
     env.routes.set('/api/shutdown',()=>response({code:'players_online',title:'untrusted title',error:'untrusted body'},409));
@@ -605,7 +605,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.equal(env.calls.filter(c=>c.url==='/api/shutdown').length,1);
     assert.equal(env.get("cards.get('first').server.shutdown"),undefined);
     assert.equal(env.get('shutdownBusy'),false);
-    const timeout=[...env.timers.values()].find(timer=>timer.milliseconds===3000);assert.ok(timeout);timeout.callback();
+    const timeout=[...env.timers.values()].find(timer=>timer.milliseconds===5000);assert.ok(timeout);timeout.callback();
     assert.equal(env.$('notice-banner').hidden,true);
   });
   await test('observed cancellation appears once and polling or relogin cannot replay it', async () => {
@@ -613,7 +613,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};await env.context.refreshStatus();
     env.servers[0].shutdown={status:'cancelled',deadline,code:'players_online',message:'服务器正在使用，请等待玩家全部退出后关闭。'};
     await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,false);
-    [...env.timers.values()].find(timer=>timer.milliseconds===3000).callback();
+    [...env.timers.values()].find(timer=>timer.milliseconds===5000).callback();
     await env.context.refreshStatus();await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
     assert.equal(env.get("cards.get('first').shutdownInfo.textContent"),'');
     env.context.loggedIn(false);env.context.loggedIn(true,env.user);await env.context.refreshStatus();
@@ -708,7 +708,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   });
   await test('status and log polling report each outage once and allow a new banner after recovery',async()=>{
     const env=makeEnvironment();await settle();
-    const expire=()=>{const timer=[...env.timers.values()].find(item=>item.milliseconds===3000);assert.ok(timer);timer.callback();};
+    const expire=()=>{const timer=[...env.timers.values()].find(item=>item.milliseconds===5000);assert.ok(timer);timer.callback();};
     env.routes.set('/api/status',()=>response({error:'status fixture unavailable'},503));
     await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,false);
     assert.equal(env.$('message').hidden,true);assert.equal(env.$('message').textContent,'');
@@ -770,7 +770,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.ok(env.calls.filter(call=>call.url==='/api/status').length>before);
     pending.resolve(response({text:'PRIVATE_DELETED_SERVER_LOG',exists:true}));await settle();assert.equal(env.$('log-text').textContent,'');
     assert.equal(env.$('notice-text').textContent,'服务器已删除并保留备份。');
-    const expiry=[...env.timers.values()].find(timer=>timer.milliseconds===3000);assert.ok(expiry);expiry.callback();assert.equal(env.$('notice-banner').hidden,true);
+    const expiry=[...env.timers.values()].find(timer=>timer.milliseconds===5000);assert.ok(expiry);expiry.callback();assert.equal(env.$('notice-banner').hidden,true);
     assert.equal(env.get('serverDeleteBusy'),false);assert.equal(env.get('deletingServerId'),null);
   });
   await test('deletion waits up to sixty seconds while ordinary status requests retain their ten-second timeout',async()=>{
@@ -817,7 +817,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   await test('backup rejection keeps the server and shows a transient error without automatic retries',async()=>{
     const env=await adminEnvironment();env.routes.set('/api/servers/delete',()=>response({error:'备份失败，服务器保留'},409));
     await env.context.deleteServer('first');assert.equal(env.get("cards.has('first')"),true);assert.equal(env.get('serverDeleteBusy'),false);
-    assert.match(env.$('notice-text').textContent,/备份失败/);const timer=[...env.timers.values()].find(item=>item.milliseconds===3000);assert.ok(timer);timer.callback();
+    assert.match(env.$('notice-text').textContent,/备份失败/);const timer=[...env.timers.values()].find(item=>item.milliseconds===5000);assert.ok(timer);timer.callback();
     assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,1);
     await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
   });
@@ -876,7 +876,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.context.startServer('first');env.servers[0]={...env.server('first',true,'failed'),label:'大厅启动未完成',gateway_enabled:true,
       gateway_failure:{id:'a'.repeat(32),kind:'lobby',message:'大厅运行进程异常退出，请查看服务器日志。'}};
     await env.context.refreshStatus();assert.equal(env.$('notice-title').textContent,'大厅启动失败');assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/First Server.*大厅运行进程异常退出/);
-    const timer=[...env.timers.values()].find(value=>value.milliseconds===3000);assert.ok(timer);timer.callback();assert.equal(env.$('notice-banner').hidden,true);
+    const timer=[...env.timers.values()].find(value=>value.milliseconds===5000);assert.ok(timer);timer.callback();assert.equal(env.$('notice-banner').hidden,true);
     await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
   });
   await test('an immediate failed startup is caught by the first status following the accepted POST',async()=>{
@@ -890,9 +890,9 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   });
   await test('a second launch can show a new event but cannot replay the previous failure',async()=>{
     const env=makeEnvironment();await settle();env.servers[0].gateway_failure={id:'d'.repeat(32),kind:'proxy',message:'第一次代理失败'};await env.context.refreshStatus();
-    const timer=[...env.timers.values()].find(value=>value.milliseconds===3000);timer.callback();env.servers[0].gateway_failure=null;await env.context.refreshStatus();
+    const timer=[...env.timers.values()].find(value=>value.milliseconds===5000);timer.callback();env.servers[0].gateway_failure=null;await env.context.refreshStatus();
     env.servers[0].gateway_failure={id:'e'.repeat(32),kind:'backend',message:'新的后端失败'};await env.context.refreshStatus();assert.match(env.$('notice-text').textContent,/新的后端失败/);
-    [...env.timers.values()].find(value=>value.milliseconds===3000).callback();env.servers[0].gateway_failure={id:'d'.repeat(32),kind:'proxy',message:'旧失败'};await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+    [...env.timers.values()].find(value=>value.milliseconds===5000).callback();env.servers[0].gateway_failure={id:'d'.repeat(32),kind:'proxy',message:'旧失败'};await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
   });
   await test('legacy startup failure labels still warn for a pending client launch without failure metadata',async()=>{
     const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>{env.servers[0]={...env.server('first',true,'failed'),label:'大厅启动未完成'};return response({message:'启动中'},202);});
@@ -908,8 +908,8 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   });
   await test('dialog and server card failure messages share a deduplication key',async()=>{
     const env=makeEnvironment();await settle();env.get("window.PanelNotice.show('dialog warning',{key:'gateway-failure:first:'+'1'.repeat(32),kind:'error'});");
-    const firstTimer=[...env.timers.values()].find(value=>value.milliseconds===3000);env.servers[0].gateway_failure={id:'1'.repeat(32),kind:'lobby',message:'card warning'};await env.context.refreshStatus();
-    assert.equal(env.$('notice-text').textContent,'dialog warning');assert.equal([...env.timers.values()].find(value=>value.milliseconds===3000),firstTimer);
+    const firstTimer=[...env.timers.values()].find(value=>value.milliseconds===5000);env.servers[0].gateway_failure={id:'1'.repeat(32),kind:'lobby',message:'card warning'};await env.context.refreshStatus();
+    assert.equal(env.$('notice-text').textContent,'dialog warning');assert.equal([...env.timers.values()].find(value=>value.milliseconds===5000),firstTimer);
   });
   await test('a stale status response containing a startup failure cannot warn in a later login scope',async()=>{
     const env=makeEnvironment();await settle();const pending=deferred();env.routes.set('/api/status',()=>pending.promise);const task=env.context.refreshStatus();
@@ -924,6 +924,39 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   await test('synchronous startup failures include administrator guidance without changing uncertain timeouts',async()=>{
     const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>response({error:'大厅必需文件缺失。'},500));await env.context.startServer('first');assert.equal(env.$('notice-text').textContent,'大厅必需文件缺失。请联系管理员。');
     const uncertain=makeEnvironment();await settle();uncertain.routes.set('/api/start',()=>hanging(uncertain.calls.at(-1).options));const task=uncertain.context.startServer('first');uncertain.fireTimeout(120000);await task;assert.match(uncertain.$('notice-text').textContent,/结果暂时未知/);assert.doesNotMatch(uncertain.$('notice-text').textContent,/请联系管理员/);
+  });
+  await test('enabled supported gateways offer an authenticated tiny selector update alongside the full client',async()=>{
+    const env=makeEnvironment();await settle();
+    const metadata={available:true,download_url:'/api/client-components/first',filename:'mc-world-selector-client-forge-1.20.1-1.1.0.jar',version:'1.1.0',size:20420};
+    env.servers[0]={...env.servers[0],gateway_enabled:true,client_selector:metadata,
+      client:{available:true,download_url:'/api/downloads/first',filename:'fixture-client.zip',size:1048576}};
+    await env.context.refreshStatus();const entry=env.get("cards.get('first')");
+    assert.equal(entry.selector.hidden,false);assert.equal(entry.selector.textContent,'下载选档组件');
+    assert.equal(entry.selector.href,metadata.download_url);assert.equal(entry.selector.download,metadata.filename);
+    assert.equal(entry.selectorHint.hidden,false);assert.match(entry.selectorHint.textContent,/CurseForge.*mods.*重启客户端/);
+    assert.equal(entry.download.hidden,false);assert.equal(entry.download.href,'/api/downloads/first');
+    assert.equal(env.calls.filter(call=>call.url.startsWith('/api/client-components/')).length,0,'status polling must not trigger automatic downloads');
+    env.servers[0]={...env.servers[0],gateway_enabled:false};await env.context.refreshStatus();
+    assert.equal(entry.selector.hidden,true);assert.equal(entry.selectorHint.hidden,true);assert.equal(entry.selector.href,undefined);assert.equal(entry.selector.download,undefined);
+    env.servers[0]={...env.servers[0],gateway_enabled:true,client_selector:null};await env.context.refreshStatus();assert.equal(entry.selector.hidden,true);
+  });
+  await test('selector downloads reject external URLs malformed filenames and invalid metadata',async()=>{
+    const env=makeEnvironment();await settle();const good={available:true,download_url:'/api/client-components/first',filename:'selector.jar',version:'1.1.0',size:20420};
+    for(const changed of [{download_url:'https://outside.example/selector.jar'},{download_url:'javascript:alert(1)'},
+      {download_url:'/api/client-components/second'},{filename:'../selector.jar'},{filename:'selector.jar\r\nX-Test: evil'},
+      {filename:'<img>.jar'},{size:0},{size:8*1024*1024+1},{size:'20420'},{available:false}]){
+      env.servers[0]={...env.servers[0],gateway_enabled:true,client_selector:{...good,...changed}};await env.context.refreshStatus();
+      const entry=env.get("cards.get('first')");assert.equal(entry.selector.hidden,true,JSON.stringify(changed));assert.equal(entry.selector.href,undefined);
+    }
+    env.servers[0]={...env.servers[0],gateway_enabled:true,client_selector:good};await env.context.refreshStatus();assert.equal(env.get("cards.get('first').selector.hidden"),false);
+    env.context.loggedIn(false);assert.equal(env.get('cards.size'),0);assert.equal(env.$('servers').children.length,0);
+  });
+  await test('a late status with selector metadata cannot repopulate cards after logout',async()=>{
+    const env=makeEnvironment();await settle();const pending=deferred();env.routes.set('/api/status',()=>pending.promise);
+    const task=env.context.refreshStatus();env.context.loggedIn(false);
+    pending.resolve(response({csrf:'old',user:env.user,servers:[{...env.server('first'),gateway_enabled:true,
+      client_selector:{available:true,download_url:'/api/client-components/first',filename:'selector.jar',version:'1.1.0',size:20000}}]}));
+    await task;assert.equal(env.get('authenticated'),false);assert.equal(env.get('cards.size'),0);assert.equal(env.$('servers').children.length,0);
   });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

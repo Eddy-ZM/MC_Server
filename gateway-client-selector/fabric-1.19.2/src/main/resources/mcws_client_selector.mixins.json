@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.mcws.client.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "mcws_client_selector.refmap.json",
+  "client": [
+    "HandshakeMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

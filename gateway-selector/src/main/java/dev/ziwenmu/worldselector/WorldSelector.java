@@ -9,6 +9,7 @@ import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.ResultedEvent.ComponentResult;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.LoginEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.player.PlayerChooseInitialServerEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
@@ -18,6 +19,7 @@ import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
+import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -40,7 +42,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
-@Plugin(id="world-selector", name="Minecraft World Selector", version="1.0.0", authors={"Ziwen Mu"})
+@Plugin(id="world-selector", name="Minecraft World Selector", version="1.1.0", authors={"Ziwen Mu"})
 public final class WorldSelector {
     private static final Pattern GROUP = Pattern.compile("[a-z0-9-]{1,40}");
     private static final Pattern WORLD = Pattern.compile("[1-9][0-9]{0,8}");
@@ -53,6 +55,8 @@ public final class WorldSelector {
     private final AtomicLong tokens = new AtomicLong();
     private final ConcurrentMap<UUID, Long> joining = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, Player> authorized = new ConcurrentHashMap<>();
+    private record Selecting(Player player,PrejoinSession session,PrejoinWire wire) { }
+    private final ConcurrentMap<UUID,Selecting> selections = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task,"world-selector-control"); thread.setDaemon(true); return thread;
     });
@@ -61,6 +65,8 @@ public final class WorldSelector {
     private String group, secret, lobby;
     private int requestTimeout = 10, startTimeout = 180;
     private volatile boolean ready;
+    private volatile LoopbackRelay loopbackRelay;
+    private boolean prejoinEnabled=true;
 
     @Inject public WorldSelector(ProxyServer proxy, Logger logger, @DataDirectory Path directory) {
         this.proxy=proxy; this.logger=logger; this.directory=directory;
@@ -82,6 +88,10 @@ public final class WorldSelector {
                 throw new IllegalArgumentException();
             if (value.has("request_timeout_seconds")) requestTimeout=value.get("request_timeout_seconds").getAsInt();
             if (value.has("start_timeout_seconds")) startTimeout=value.get("start_timeout_seconds").getAsInt();
+            if (value.has("prejoin_enabled")) {
+                if (!value.get("prejoin_enabled").isJsonPrimitive() || !value.getAsJsonPrimitive("prejoin_enabled").isBoolean()) throw new IllegalArgumentException();
+                prejoinEnabled=value.get("prejoin_enabled").getAsBoolean();
+            }
             if (requestTimeout<2 || requestTimeout>30 || startTimeout<10 || startTimeout>600) throw new IllegalArgumentException();
             Path certificate=Path.of(value.get("certificate_path").getAsString());
             if (!certificate.isAbsolute() || Files.isSymbolicLink(certificate) || Files.size(certificate)>1048576 ||
@@ -102,6 +112,11 @@ public final class WorldSelector {
             proxy.getCommandManager().register(proxy.getCommandManager().metaBuilder("worlds").plugin(this).build(),new MenuCommand());
             scheduler.scheduleWithFixedDelay(this::heartbeat,0,5,TimeUnit.SECONDS);
             logger.info("World selector initialized; authenticated local controller required");
+            try {
+                loopbackRelay=LoopbackRelay.forProxy(proxy.getBoundAddress(),logger::info,logger::warn);
+            } catch (RuntimeException unavailable) {
+                logger.warn("Localhost relay unavailable; the existing proxy listener is unchanged");
+            }
         } catch (Exception ignored) {
             ready=false;logger.error("World selector is disabled: invalid private configuration or pinned certificate");
         }
@@ -139,29 +154,119 @@ public final class WorldSelector {
     @Subscribe(order=PostOrder.LAST) public EventTask login(LoginEvent event) {
         Player player=event.getPlayer();
         if (!ready || !player.isOnlineMode()) { event.setResult(ComponentResult.denied(Component.text("入口暂未就绪或正版身份未验证")));return null; }
-        return EventTask.resumeWhenComplete(request("catalog",identity(player)).handle((reply,error) -> {
-            if (error!=null || !reply.json().has("allowed") || !reply.json().get("allowed").getAsBoolean())
+        return EventTask.resumeWhenComplete(request("catalog",identity(player)).thenCompose(reply -> {
+            if (!strictBoolean(reply.json(),"allowed") || !player.isActive()) {
                 event.setResult(ComponentResult.denied(Component.text("暂无法验证存档访问权限，请稍后重试")));
-            else if (player.isActive()) authorized.put(player.getUniqueId(),player);
-            return null;
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            Player existing=authorized.putIfAbsent(player.getUniqueId(),player);
+            if (existing!=null && existing!=player) {
+                if (existing.isActive() || !authorized.replace(player.getUniqueId(),existing,player)) {
+                    event.setResult(ComponentResult.denied(Component.text("此账号已有连接，请先退出后重试")));
+                    return CompletableFuture.<Void>completedFuture(null);
+                }
+            }
+            if (!prejoinEnabled) return CompletableFuture.<Void>completedFuture(null);
+            if (selections.size()>=256 && !selections.containsKey(player.getUniqueId())) {
+                event.setResult(ComponentResult.denied(Component.text("选档入口连接已满，请稍后再试")));
+                authorized.remove(player.getUniqueId(),player);return CompletableFuture.<Void>completedFuture(null);
+            }
+            try {
+                Selecting state=createSelection(player,reply.json());
+                Selecting old=selections.put(player.getUniqueId(),state);
+                if (old!=null && old.player()!=player) old.session().close();
+                if (state.wire().modern()) return state.wire().start(state.session()).thenCompose(ignored->state.session().selection().thenApply(name->null));
+                return CompletableFuture.<Void>completedFuture(null);
+            } catch (RuntimeException invalid) {
+                event.setResult(ComponentResult.denied(Component.text("连接前选档适配暂不可用，请更新客户端或联系管理员")));
+                authorized.remove(player.getUniqueId(),player);
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+        }).exceptionally(error -> {
+            event.setResult(ComponentResult.denied(Component.text("连接前选档验证失败，请更新客户端后重新连接")));
+            Selecting state=selections.get(player.getUniqueId());
+            if (state!=null && state.player()==player && selections.remove(player.getUniqueId(),state)) state.session().close();
+            authorized.remove(player.getUniqueId(),player);return null;
         }));
     }
 
-    @Subscribe(order=PostOrder.LAST) public void initial(PlayerChooseInitialServerEvent event) {
+    private static boolean strictBoolean(JsonObject object,String key) {
+        return object.has(key) && object.get(key).isJsonPrimitive() && object.getAsJsonPrimitive(key).isBoolean() && object.get(key).getAsBoolean();
+    }
+
+    private Selecting createSelection(Player player,JsonObject catalog) {
+        if (!catalog.has("worlds") || !catalog.get("worlds").isJsonArray() || catalog.getAsJsonArray("worlds").size()>256) throw new IllegalArgumentException();
+        List<PrejoinProtocol.World> worlds=new ArrayList<>();
+        for (JsonElement element:catalog.getAsJsonArray("worlds")) {
+            JsonObject world=element.getAsJsonObject();
+            if (!world.has("id") || !world.getAsJsonPrimitive("id").isString() || !world.has("name") || !world.getAsJsonPrimitive("name").isString() ||
+                    !world.has("available") || !world.getAsJsonPrimitive("available").isBoolean()) throw new IllegalArgumentException();
+            String id=world.get("id").getAsString();
+            if (!PrejoinProtocol.worldId(id)) throw new IllegalArgumentException();
+            worlds.add(new PrejoinProtocol.World(id,PrejoinProtocol.name(world.get("name").getAsString()),world.get("available").getAsBoolean()));
+        }
+        PrejoinWire wire=new PrejoinWire(player);
+        byte[] randomNonce=new byte[16];random.nextBytes(randomNonce);
+        PrejoinSession.Controller controller=new PrejoinSession.Controller() {
+            @Override public CompletionStage<PrejoinSession.Ensure> ensure(String world) {
+                JsonObject body=identity(player);body.addProperty("world_id",world);
+                return request("ensure",body).thenApply(reply -> {
+                    JsonObject data=reply.json();
+                    if (!data.has("ready") || !data.getAsJsonPrimitive("ready").isBoolean()) throw new IllegalStateException();
+                    if (data.get("ready").getAsBoolean()) return new PrejoinSession.Ensure(true,data.get("server_name").getAsString());
+                    if (reply.status()!=202) throw new IllegalStateException();
+                    return new PrejoinSession.Ensure(false,null);
+                });
+            }
+            @Override public CompletionStage<Boolean> authorize(String server) {
+                JsonObject body=identity(player);body.addProperty("server_name",server);
+                return request("authorize",body).thenApply(reply->strictBoolean(reply.json(),"allowed"));
+            }
+        };
+        PrejoinSession session=new PrejoinSession(HexFormat.of().formatHex(randomNonce),worlds,wire,controller,scheduler,
+                ()->ready && player.isActive() && authorized.get(player.getUniqueId())==player,System::nanoTime,
+                message->{if(player.isActive())player.disconnect(Component.text(message));});
+        return new Selecting(player,session,wire);
+    }
+
+    @Subscribe(order=PostOrder.LAST) public EventTask postlogin(PostLoginEvent event) {
+        if (!prejoinEnabled || !event.getPlayer().getProtocolVersion().lessThan(ProtocolVersion.MINECRAFT_1_13)) return null;
+        Selecting state=selections.get(event.getPlayer().getUniqueId());
+        if (state==null || state.player()!=event.getPlayer()) {event.getPlayer().disconnect(Component.text(PrejoinSession.UPDATE_CLIENT));return null;}
+        return EventTask.resumeWhenComplete(state.wire().start(state.session()).exceptionally(error->{state.session().fail("旧版客户端选档连接暂不可用，请更新客户端后重新连接");return null;}));
+    }
+
+    @Subscribe(order=PostOrder.LAST) public EventTask initial(PlayerChooseInitialServerEvent event) {
         Player player=event.getPlayer();
+        if (prejoinEnabled) {
+            event.setInitialServer(null);
+            Selecting state=selections.get(player.getUniqueId());
+            if (!ready || authorized.get(player.getUniqueId())!=player || state==null || state.player()!=player) {
+                player.disconnect(Component.text("连接前选档未完成，请更新客户端后重新连接"));return null;
+            }
+            return EventTask.resumeWhenComplete(state.session().selection().handle((name,error)-> {
+                if (error!=null || !ready || !player.isActive() || authorized.get(player.getUniqueId())!=player) return null;
+                Optional<RegisteredServer> target=proxy.getServer(name);
+                if (!name.matches("world-[1-9][0-9]{0,8}") || target.isEmpty()) player.disconnect(Component.text("所选存档连接配置尚未就绪，请联系管理员"));
+                else event.setInitialServer(target.get());
+                return null;
+            }));
+        }
         if (!ready || authorized.get(player.getUniqueId())!=player || !player.isOnlineMode()) {
-            player.disconnect(Component.text("正版验证或存档权限未完成"));return;
+            player.disconnect(Component.text("正版验证或存档权限未完成"));return null;
         }
         Optional<RegisteredServer> server=proxy.getServer(lobby);
-        if (server.isEmpty()) {player.disconnect(Component.text("存档选择大厅尚未就绪"));return;}
+        if (server.isEmpty()) {player.disconnect(Component.text("存档选择大厅尚未就绪"));return null;}
         event.setInitialServer(server.get());
+        return null;
     }
 
     @Subscribe(order=PostOrder.LAST) public EventTask preconnect(ServerPreConnectEvent event) {
         Player player=event.getPlayer();
         RegisteredServer target=event.getResult().getServer().orElse(null);
         String server=target==null?"":target.getServerInfo().getName();
-        if (!ready || !player.isOnlineMode() || authorized.get(player.getUniqueId())!=player || !SERVER.matcher(server).matches()) {
+        if (!ready || !player.isOnlineMode() || authorized.get(player.getUniqueId())!=player || !SERVER.matcher(server).matches() ||
+                (prejoinEnabled && "lobby".equals(server))) {
             event.setResult(ServerPreConnectEvent.ServerResult.denied());return null;
         }
         // Deny before starting asynchronous I/O. Exceptions and malformed
@@ -178,12 +283,21 @@ public final class WorldSelector {
     }
 
     @Subscribe public void connected(ServerConnectedEvent event) {
-        if (lobby.equals(event.getServer().getServerInfo().getName())) menu(event.getPlayer());
+        if (!prejoinEnabled && lobby.equals(event.getServer().getServerInfo().getName())) menu(event.getPlayer());
     }
     @Subscribe public void disconnected(DisconnectEvent event) {
         if (authorized.remove(event.getPlayer().getUniqueId(),event.getPlayer())) joining.remove(event.getPlayer().getUniqueId());
+        Selecting state=selections.get(event.getPlayer().getUniqueId());
+        if (state!=null && state.player()==event.getPlayer() && selections.remove(event.getPlayer().getUniqueId(),state)) state.session().close();
     }
-    @Subscribe public void shutdown(ProxyShutdownEvent event) { ready=false;scheduler.shutdownNow(); }
+    @Subscribe public void shutdown(ProxyShutdownEvent event) {
+        ready=false;
+        for (Selecting state:selections.values()) state.session().close();
+        selections.clear();
+        LoopbackRelay relay=loopbackRelay;
+        if (relay!=null) relay.close();
+        scheduler.shutdownNow();
+    }
 
     private void menu(Player player) {
         if (!ready || !player.isActive() || authorized.get(player.getUniqueId())!=player) return;
@@ -245,20 +359,36 @@ public final class WorldSelector {
         if (!ready) return;
         Collection<Player> all=proxy.getAllPlayers();
         if (all.size()>256) {logger.warn("World selector heartbeat withheld: player capacity exceeded");return;}
-        JsonArray players=new JsonArray();
+        Map<UUID,JsonObject> combined=new LinkedHashMap<>();
         for (Player player:all) {
             if (!player.isOnlineMode() || player.getCurrentServer().isEmpty()) continue;
-            JsonObject item=identity(player);item.addProperty("server_name",player.getCurrentServer().get().getServerInfo().getName());players.add(item);
+            JsonObject item=identity(player);item.addProperty("server_name",player.getCurrentServer().get().getServerInfo().getName());combined.put(player.getUniqueId(),item);
         }
+        for (Selecting state:selections.values()) {
+            Player player=state.player();
+            if ((!state.session().pending() && player.getCurrentServer().isPresent()) || !player.isActive() || !player.isOnlineMode() || authorized.get(player.getUniqueId())!=player) continue;
+            JsonObject item=identity(player);item.addProperty("server_name","pending-selection");combined.putIfAbsent(player.getUniqueId(),item);
+        }
+        if (combined.size()>256) {logger.warn("World selector heartbeat withheld: total connection capacity exceeded");return;}
+        JsonArray players=new JsonArray();for(JsonObject item:combined.values())players.add(item);
         JsonObject body=new JsonObject();body.add("players",players);
         request("heartbeat",body).thenAccept(reply -> {
             JsonElement stop=reply.json().get("stop_proxy");
             if (stop!=null && stop.isJsonPrimitive() && stop.getAsJsonPrimitive().isBoolean() &&
-                    stop.getAsBoolean() && proxy.getPlayerCount()==0) {
+                    stop.getAsBoolean() && proxy.getPlayerCount()==0 && !pendingPremiumConnection()) {
                 ready=false;
                 proxy.shutdown(Component.text("服务器已保存并关闭"));
             }
         }).exceptionally(error->null);
+    }
+
+    private boolean pendingPremiumConnection() {
+        for (Selecting state:selections.values()) {
+            Player player=state.player();
+            if (player.isActive() && player.isOnlineMode() && authorized.get(player.getUniqueId())==player &&
+                    (state.session().pending() || player.getCurrentServer().isEmpty())) return true;
+        }
+        return false;
     }
 
     private final class MenuCommand implements SimpleCommand {

@@ -117,7 +117,23 @@ if((Test-Path -LiteralPath $configPath) -and -not $EnableProductionFirewall){
         if(-not $previousTask -or $previousTask.State.ToString() -ne 'Running'){$firewallVerified=$false}
     }
 }
-$config=[ordered]@{backend='windows-appcontainer-v1';active_process_limit=1;test_active_process_limit=32;production_firewall_verified=$firewallVerified;runtimes=$runtimes;provisioned_at=(Get-Date).ToString('o')}
+$gatewaySupport=$null
+$panelDefaults=Join-Path $PSScriptRoot 'config.json'
+$entryOnly=$false
+if(Test-Path -LiteralPath $panelDefaults -PathType Leaf){$entryOnly=(Get-Content -LiteralPath $panelDefaults -Raw | ConvertFrom-Json).gateway_default_enabled -eq $true}
+$installedBroker=Join-Path $env:ProgramFiles 'MinecraftImportBroker\import-network-broker.ps1'
+$reviewedBroker=Join-Path $PSScriptRoot 'import-network-broker.ps1'
+if($firewallVerified -and $entryOnly -and (Test-Path -LiteralPath $installedBroker -PathType Leaf) -and (Test-Path -LiteralPath $reviewedBroker -PathType Leaf)){
+    $activeBrokerTask=Get-ScheduledTask -TaskName 'MinecraftImportNetworkBroker' -ErrorAction SilentlyContinue
+    if($activeBrokerTask -and $activeBrokerTask.State.ToString() -eq 'Running' -and
+       (Get-FileHash -LiteralPath $installedBroker).Hash -eq (Get-FileHash -LiteralPath $reviewedBroker).Hash -and
+       [IO.File]::ReadAllText($reviewedBroker).Contains('windows-appcontainer-gateway-v1')){
+        $gatewaySupport='windows-appcontainer-gateway-v1'
+        . (Join-Path $PSScriptRoot 'gateway-network-policy.ps1')
+        Set-MinecraftGatewayInboundPolicy -Runtimes ([pscustomobject]$runtimes) | Out-Null
+    }
+}
+$config=[ordered]@{backend='windows-appcontainer-v1';active_process_limit=1;test_active_process_limit=32;production_firewall_verified=$firewallVerified;gateway_backend_support=$gatewaySupport;runtimes=$runtimes;provisioned_at=(Get-Date).ToString('o')}
 $config | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding utf8
 $setupSuccess=$true
 [ordered]@{configured=$true;backend='windows-appcontainer-v1';runtimes=@($runtimes.Keys);productionFirewallVerified=$firewallVerified;untrustedCodeExecuted=$false} | ConvertTo-Json -Depth 4

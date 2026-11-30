@@ -191,7 +191,7 @@ test('duplicate and unknown token completion cannot finish a newer request', () 
   env.api.end(current); released(env);
 });
 
-test('failed request releases loading while late completion leaves the three-second banner intact', () => {
+test('failed request releases loading while late completion leaves the five-second banner intact', () => {
   const env = environment(); env.api.finishBoot();
   const token = env.api.begin('正在启动'); env.api.fail('连接失败，请检查网络');
   const text = env.$('notice-text').textContent;

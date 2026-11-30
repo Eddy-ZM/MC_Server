@@ -82,13 +82,15 @@ function fixture({ body = true, markup = true } = {}) {
   };
 }
 
-test('all notifications last exactly three seconds and ignore caller duration', () => {
+test('all notifications last exactly five seconds and ignore caller duration', () => {
   const f = fixture();
   f.notice.show('开始启动', { duration: 90000, kind: 'success' });
   assert.equal(f.banner.hidden, false);
   assert.equal(f.banner.dataset.kind, 'success');
-  assert.equal([...f.timers.values()][0].delay, 3000);
-  f.tick(2999);
+  assert.equal([...f.timers.values()][0].delay, 5000);
+  f.tick(3000);
+  assert.equal(f.banner.hidden, false);
+  f.tick(1999);
   assert.equal(f.text.textContent, '开始启动');
   f.tick(1);
   assert.equal(f.banner.hidden, true);
@@ -106,7 +108,7 @@ test('last notification wins and old callback cannot clear its replacement', () 
   stale();
   assert.equal(f.banner.hidden, false);
   assert.equal(f.text.textContent, 'second');
-  f.tick(2999);
+  f.tick(4999);
   assert.equal(f.banner.hidden, false);
   f.tick(1);
   assert.equal(f.banner.hidden, true);
@@ -115,7 +117,7 @@ test('last notification wins and old callback cannot clear its replacement', () 
 test('keyed events remain deduplicated after timeout or explicit clear', () => {
   const f = fixture();
   f.notice.show('network unavailable', { key: 'network' });
-  f.tick(3000);
+  f.tick(5000);
   f.notice.show('same old event', { key: 'network' });
   assert.equal(f.banner.hidden, true);
   f.notice.show('another event', { key: 'server' });
@@ -132,14 +134,14 @@ test('duplicate event cannot replace or extend an unrelated visible notification
   f.tick(2000);
   f.notice.show('earlier failure repeated', { key: 'failure' });
   assert.equal(f.text.textContent, 'latest successful action');
-  f.tick(1000);
+  f.tick(3000);
   assert.equal(f.banner.hidden, true);
 });
 
 test('forget after recovery permits a genuinely new keyed error', () => {
   const f = fixture();
   f.notice.show('first outage', { key: 'network' });
-  f.tick(3000);
+  f.tick(5000);
   f.notice.forget('network');
   assert.equal(f.banner.hidden, true);
   f.notice.show('new outage', { key: 'network' });
@@ -229,10 +231,10 @@ test('missing fake DOM body or markup is harmless and never stores notifications
   assert.equal(missing.timers.size, 0);
 });
 
-test('retry requires an explicit click and disappears with the three-second notification',()=>{
+test('retry requires an explicit click and disappears with the five-second notification',()=>{
   const f=fixture();let calls=0;
   f.notice.show('请求失败',{action:()=>{calls++;}});
-  assert.equal(f.retry.hidden,false);f.tick(3000);
+  assert.equal(f.retry.hidden,false);f.tick(5000);
   assert.equal(calls,0);assert.equal(f.retry.hidden,true);assert.equal(f.retry.onclick,null);
   f.notice.show('再次失败',{action:()=>{calls++;}});f.retry.onclick();
   assert.equal(calls,1);assert.equal(f.banner.hidden,true);f.tick(60000);assert.equal(calls,1);

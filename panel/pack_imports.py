@@ -359,6 +359,7 @@ class ImportService:
         job, directory = self.jobs[key], self._dir(key)
         safe_unpack(directory/'upload.zip', directory/'extracted', job['filename'])
         analysis = analyze_pack(directory/'extracted', job['filename'], job['kind'])
+        if getattr(self.manager,'config',{}).get('gateway_default_enabled',False):analysis['gateway_entry_required']=True
         if job['name'].strip():
             analysis['name'] = job['name'].strip()
         with self.lock:

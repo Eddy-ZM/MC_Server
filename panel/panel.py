@@ -31,7 +31,8 @@ from server_delete import ServerDeletion, recover_pending
 from world_store import WorldStore, WorldError
 from world_management import WorldManagement
 from gateway_manager import GatewayManager
-from gateway_security import GatewayError
+from gateway_security import GatewayError, plain as plain_gateway_file, read as read_gateway_file
+import gateway_client_components as client_components
 from maintenance import MaintenanceStore, MaintenanceError, maintenance_page
 from import_policy import ImportPolicyStore, ImportPolicyError
 
@@ -356,6 +357,8 @@ class Manager:
                 if gateway.enabled(server['id']) and result['state'] in {'running','starting'}:
                     overlay=dict(overlay,state='blocked',label='检测到原服务端进程，请先停用入口并在原服处理',can_start=False,can_stop=False)
                 result.update(overlay)
+        if server.get('managed') and self.config.get('gateway_default_enabled') and not (gateway and gateway.enabled(server['id'])) and result.get('can_start'):
+            result.update(state='blocked',label='正版存档入口尚未就绪',can_start=False,can_stop=False)
         return result
 
     def original_status(self, server):
@@ -456,6 +459,8 @@ class Manager:
             server = self.servers.get(key)
             if server is None:
                 return 404, {'error': '服务器不存在'}
+            if server.get('managed') and self.config.get('gateway_default_enabled'):
+                return 409,{'error':'正版存档入口正在准备或尚未就绪，请等待入口启用后再启动。'}
             # A player may click before the page's next three-second refresh.
             # Always inspect manual launches again inside the launch lock.
             self.discovery.scan(force=True)
@@ -560,6 +565,31 @@ class Application:
                 from pack_imports import ImportService
                 self._imports = ImportService(self.config, self.manager, config_path=BASE/'config.json')
             return self._imports
+
+    def client_selector(self, key):
+        """Return only the verified client component for an enabled known server."""
+        with self.manager.lock, self.gateways.lock:
+            if key not in self.manager.servers:
+                raise KeyError(key)
+            if self.gateways.error:
+                raise client_components.ClientComponentError('存档入口组件暂不可用，请联系管理员。')
+            group = self.gateways.groups.get(key, {})
+            if not group.get('enabled'):
+                return None
+            facts = dict((group.get('plan') or {}).get('facts') or {})
+        return client_components.select_component(facts.get('minecraft'), facts.get('loader'))
+
+    def public_client_selector(self, key):
+        try:
+            item = self.client_selector(key)
+            if item is None:
+                return None
+            size = Path(item['path']).stat().st_size
+            return {'available':True, 'download_url':'/api/client-components/'+key,
+                    'filename':item['filename'], 'version':str(item.get('version', '1.1.0'))[:40],
+                    'size':size, 'sha256':item['sha256']}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def delete_server(self, key, actor_id):
         with self.action_lock:
@@ -788,6 +818,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if download_match.group(1) not in self.app.manager.servers:
                 return self.respond(404, {'error': '客户端整合包不存在'})
             return self.app.downloads.serve(self, download_match.group(1), head_only=self.command == 'HEAD')
+        component_match = re.fullmatch(r'/api/client-components/([a-z0-9-]{1,40})', self.path)
+        if component_match:
+            if not self.app.get_session(self.headers.get('Cookie'),self.client_address[0]):
+                return self.respond(401, {'error':'请先登录'})
+            try:
+                component = self.app.client_selector(component_match.group(1))
+                if component is None:
+                    return self.respond(404, {'error':'此服务器的选档组件暂不可用，请联系管理员。'})
+                root = plain_gateway_file(client_components.ROOT,exists=True,directory=True)
+                filename = component['filename']
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,160}[.]jar',filename):
+                    raise GatewayError('Invalid component name')
+                path = plain_gateway_file(root/filename,exists=True,directory=False)
+                if path != Path(component['path']):
+                    raise GatewayError('Invalid component path')
+                data = read_gateway_file(path,8*1024*1024)
+                if not data or hashlib.sha256(data).hexdigest()!=component['sha256']:
+                    raise GatewayError('Component changed during download')
+                return self.respond(200,data,'application/java-archive',headers={
+                    'Content-Disposition':'attachment; filename="'+filename+'"',
+                    'X-Content-SHA256':component['sha256']})
+            except KeyError:
+                return self.respond(404, {'error':'服务器或选档组件不存在'})
+            except (OSError,ValueError,TypeError):
+                return self.respond(503, {'error':'选档组件暂时无法安全下载，请联系管理员。'})
         gateway_match = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/gateway', self.path)
         if gateway_match:
             session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
@@ -825,7 +880,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             servers=[]
             for server in self.app.manager.snapshot():
                 plan=(self.app.gateways.shutdown_snapshot(server['id']) if self.app.gateways.enabled(server['id']) else self.app.shutdowns.snapshot(server['id']))
-                server=dict(server,client=clients.get(server['id']),shutdown=plan)
+                server=dict(server,client=clients.get(server['id']),shutdown=plan,
+                            gateway_enabled=self.app.gateways.enabled(server['id']),
+                            client_selector=self.app.public_client_selector(server['id']))
                 if plan and plan['status'] in {'scheduled','stopping'}:
                     server['can_start']=False
                     server['can_stop']=False

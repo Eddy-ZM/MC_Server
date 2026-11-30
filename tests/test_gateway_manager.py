@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import secrets
 import threading
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -351,6 +352,127 @@ class GatewayManagerTests(unittest.TestCase):
         with mock.patch.object(module,'process_state',return_value=True),mock.patch.object(self.gateway,'_rcon_target',return_value=target),mock.patch.object(module,'send_rcon',return_value=['reloaded']) as send:
             self.gateway._sync_lobby_whitelist('first',self.manifest)
         send.assert_called_once_with(target,['whitelist reload'])
+
+
+    def test_default_entry_prepares_candidate_once_and_throttles(self):
+        self.group.update(status='unprepared');self.group.pop('manifest_sha256')
+        with mock.patch.object(self.gateway,'action',return_value=(202,{})) as action:
+            self.gateway._apply_default_entry('first');self.gateway._apply_default_entry('first')
+        action.assert_called_once_with('first','prepare')
+        self.assertTrue(self.group['entry_requested'])
+
+    def test_default_entry_respects_explicit_disable_and_busy_source(self):
+        self.group['entry_requested']=False
+        with mock.patch.object(self.gateway,'action') as action:
+            self.gateway._apply_default_entry('first');action.assert_not_called()
+        self.group.pop('entry_requested');self.group.update(status='unprepared');self.manager.state='running'
+        with mock.patch.object(self.gateway,'action') as action:
+            self.gateway._apply_default_entry('first');action.assert_not_called()
+
+    def test_default_entry_enables_prepared_copy(self):
+        self.gateway._apply_default_entry('first')
+        self.assertTrue(self.group['enabled']);self.assertTrue(self.group['entry_requested'])
+        self.assertEqual((self.fixture.source/'world/level.dat').read_bytes(),b'saved world')
+
+    def test_same_port_entry_modes_can_be_enabled_but_active_peer_blocks(self):
+        self.manager.config['gateway_default_enabled']=True
+        self.manager.servers['peer']=dict(self.entry,id='peer')
+        peer={'id':'peer','enabled':True,'processes':{}}
+        self.gateway.groups['peer']=peer
+        self.assertEqual(self.gateway.action('first','enable')[0],200)
+        self.group.update(enabled=False,status='prepared')
+        with mock.patch.object(self.gateway,'_all_stopped',side_effect=lambda group:group is not peer):
+            self.assertEqual(self.gateway.action('first','enable')[0],409)
+
+    def test_prejoin_launch_starts_proxy_without_lobby_or_world(self):
+        self.enable()
+        with mock.patch.object(self.gateway,'_prejoin_available',return_value=True), \
+             mock.patch.object(self.gateway,'_upgrade_legacy_dependencies'), \
+             mock.patch.object(self.gateway,'_sync',return_value=self.manifest), \
+             mock.patch.object(self.gateway,'_spawn_proxy') as proxy, \
+             mock.patch.object(self.gateway,'_spawn_backend') as backend:
+            code,value=self.gateway.launch('first')
+        self.assertEqual(code,202);proxy.assert_called_once_with('first');backend.assert_not_called()
+        self.assertFalse(self.group['launch_requested'])
+        self.assertTrue(self.group['prejoin_selection'])
+
+    def test_prejoin_rejects_lobby_and_pending_selector_counts_as_online(self):
+        self.enable();self.group['prejoin_selection']=True
+        code,_=self.request('authorize',{'uuid':PLAYER,'name':'ExamplePlayer','server_name':'lobby'})
+        self.assertEqual(code,403)
+        code,_=self.request('heartbeat',{'players':[{'uuid':PLAYER,'name':'ExamplePlayer','server_name':'pending-selection'}]})
+        self.assertEqual(code,200)
+        with mock.patch.object(self.gateway,'_proxy_alive',return_value=True):self.assertEqual(self.gateway._online_total('first'),1)
+
+    def test_peer_launch_is_blocked_even_before_its_socket_listens(self):
+        self.enable();self.manager.servers['peer']=dict(self.entry,id='peer')
+        peer={'id':'peer','enabled':True,'processes':{'proxy':{'pid':4321}}}
+        self.gateway.groups['peer']=peer
+        with mock.patch.object(self.gateway,'_all_stopped',side_effect=lambda value:value is not peer), \
+             mock.patch.object(self.gateway,'_spawn_proxy') as proxy:
+            self.assertEqual(self.gateway.launch('first')[0],409)
+        proxy.assert_not_called();self.assertNotIn('launch_id',self.group)
+
+    def test_pending_isolated_launch_is_durable_and_blocks_removal(self):
+        self.group['backend_pending']={'1':{'generation':'a'*32,'at':self.clock}}
+        self.gateway._save()
+        restored=GatewayManager(self.manager,self.shutdowns,threading.RLock(),self.base,
+            runtime_root=self.root/'gateways',state_root=self.root/'state',components=self.component,
+            clock=lambda:self.clock,port_check=lambda port:False)
+        self.assertFalse(restored._all_stopped(restored.groups['first']))
+        self.assertEqual(restored.groups['first']['backend_pending'],self.group['backend_pending'])
+        self.assertEqual(restored.action('first','remove')[0],409)
+
+    def test_isolated_launch_does_not_block_controller_or_duplicate_launch(self):
+        started=threading.Event();finish=threading.Event()
+        class Pending(Exception):pass
+        def launch(*args,**kwargs):
+            started.set();finish.wait(5)
+            return SimpleNamespace(pid=4321)
+        fake=SimpleNamespace(launch=mock.Mock(side_effect=launch),GatewayStartupPending=Pending,recover=mock.Mock())
+        with mock.patch.dict(sys.modules,{'gateway_isolation':fake}),mock.patch.object(self.gateway,'_record_process') as record, \
+             mock.patch.object(self.gateway,'track_backend_startup'):
+            self.gateway._start_isolated_backend('first','1',self.manifest)
+            self.assertTrue(started.wait(2));self.assertFalse(self.gateway._all_stopped(self.group))
+            self.gateway._recover_isolated_backends('first');fake.recover.assert_not_called()
+            self.gateway._spawn_backend('first','1',self.manifest)
+            self.assertEqual(fake.launch.call_count,1)
+            finish.set();self.gateway.backend_threads[('first','1')].join(3)
+            record.assert_called_once();self.assertFalse(self.group['backend_pending'])
+
+    def test_isolated_unknown_supervisor_remains_reserved_until_verified_stopped(self):
+        self.group['backend_pending']={'1':{'generation':'a'*32,'at':self.clock}}
+        fake=SimpleNamespace(recover=mock.Mock(return_value={'state':'pending','record':None}))
+        with mock.patch.dict(sys.modules,{'gateway_isolation':fake}):
+            self.gateway._recover_isolated_backends('first')
+        self.assertIn('1',self.group['backend_pending']);self.assertFalse(self.gateway._all_stopped(self.group))
+
+    def test_isolated_adoption_failure_keeps_pending_for_retry(self):
+        self.group['backend_pending']={'1':{'generation':'a'*32,'at':self.clock}}
+        fake=SimpleNamespace(recover=mock.Mock(return_value=SimpleNamespace(pid=4321)))
+        with mock.patch.dict(sys.modules,{'gateway_isolation':fake}), \
+             mock.patch.object(self.gateway,'_record_process',side_effect=[GatewayError('identity unavailable'),None]), \
+             mock.patch.object(self.gateway,'track_backend_startup'):
+            with self.assertRaises(GatewayError):self.gateway._recover_isolated_backends('first')
+            self.assertIn('1',self.group['backend_pending'])
+            self.gateway._recover_isolated_backends('first')
+        self.assertFalse(self.group['backend_pending'])
+
+    def test_pending_backend_blocks_shutdown_and_proxy_stop(self):
+        self.enable();self.group['backend_pending']={'1':{'generation':'a'*32,'at':self.clock}}
+        self.assertEqual(self.gateway.request_shutdown('first')[0],409)
+        self.group['shutdown']={'status':'stopping'}
+        code,value=self.request('heartbeat',{'players':[]})
+        self.assertEqual(code,200);self.assertFalse(value['stop_proxy'])
+        self.group['shutdown']={'status':'scheduled','deadline':self.clock-1}
+        fake=SimpleNamespace(recover=mock.Mock(return_value={'state':'pending'}))
+        with mock.patch.dict(sys.modules,{'gateway_isolation':fake}):self.gateway._tick_group('first')
+        self.assertEqual(self.group['shutdown']['status'],'cancelled')
+
+    def test_managed_source_cannot_use_an_unmanaged_manifest(self):
+        self.manager.servers['first']['managed']=True
+        with self.assertRaisesRegex(GatewayError,'隔离登记'):
+            self.gateway._manifest('first')
 
 
 if __name__=='__main__':unittest.main()

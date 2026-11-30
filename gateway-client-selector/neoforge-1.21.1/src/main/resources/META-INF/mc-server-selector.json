@@ -1,0 +1,7 @@
+{
+  "component": "mc-world-selector-client",
+  "protocol": 1,
+  "minecraft": "1.21.1",
+  "loader": "neoforge",
+  "version": "1.1.0"
+}

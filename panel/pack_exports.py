@@ -129,6 +129,10 @@ def build_client_export(analysis,extracted,destination,cache,notify):
         for mod in inspect_mods(source)['mods']:
             if str(mod.get('environment','')).lower()=='server':mapping.pop(mod['path'],None)
         warnings.append('客户端基于服务端内容生成；客户端专用优化或界面模组可能需要自行补充，尚未实际启动客户端验证')
+    from gateway_client_components import add_to_client_export, ClientComponentError
+    try:selector=add_to_client_export(analysis,mapping)
+    except ClientComponentError as error:raise PackError(str(error)) from error
+    if selector:notify('已加入匹配版本的连接前存档选择组件')
     loader=[] if kind=='vanilla' else [{'id':kind+'-'+version,'primary':True}]
     manifest={'minecraft':{'version':mc,'modLoaders':loader},'manifestType':'minecraftModpack','manifestVersion':1,
               'name':analysis['name'],'version':analysis.get('version') or 'generated','author':'Ziwen Mu',
@@ -137,6 +141,7 @@ def build_client_export(analysis,extracted,destination,cache,notify):
         'overrides/README_导入说明.txt':('使用 CurseForge → Import → Import Profile .zip 选择本压缩包。\n'
             f'Minecraft {mc} / {kind} {version or ""}\n'
             '需登录 Minecraft Java 正版账号。多人游戏请使用网站显示的 Tailscale 地址和端口。\n'
+            +('本包包含存档选择组件；加入服务器后先选择存档，再进入世界。\n' if selector else '')+
             '本包已校验结构、文件完整性及版本；尚未实际启动客户端或进行真人入服测试。\n'+'\n'.join(warnings)).encode('utf-8')}
     if not mapping:generated['overrides/.pack-marker.txt']=b'Generated CurseForge client overrides\n'
     _write_zip(Path(destination),{'overrides/'+name:path for name,path in mapping.items()},generated)

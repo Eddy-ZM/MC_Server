@@ -1,0 +1,21 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="All Rights Reserved"
+[[mods]]
+modId="mcws_client_selector"
+version="1.1.0"
+displayName="Minecraft World Selector"
+displayTest="IGNORE_SERVER_VERSION"
+description="Client login screen for selecting an authenticated server world before loading it."
+[[dependencies.mcws_client_selector]]
+modId="forge"
+mandatory=true
+versionRange="[47,)"
+ordering="NONE"
+side="CLIENT"
+[[dependencies.mcws_client_selector]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1]"
+ordering="NONE"
+side="CLIENT"

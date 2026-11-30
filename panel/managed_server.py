@@ -24,6 +24,8 @@ def load_server(config_path, key):
     if len(candidates)!=1:
         raise ValueError('The imported server is not registered')
     server = candidates[0]
+    if config.get('gateway_default_enabled'):
+        raise ValueError('Imported servers use authenticated world entries; start them from the panel')
     cwd = Path(server['cwd'])
     if cwd.resolve()!=cwd or cwd.parent!=SERVER_ROOT or cwd.is_symlink():
         raise ValueError('Invalid registered import directory')

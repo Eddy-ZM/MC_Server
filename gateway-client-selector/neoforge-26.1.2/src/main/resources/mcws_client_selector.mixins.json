@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.mcws.client.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "QueryPacketMixin",
+    "HandshakeMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

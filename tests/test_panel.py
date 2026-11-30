@@ -58,6 +58,13 @@ class Fixture(unittest.TestCase):
 
 
 class ManagerTests(Fixture):
+    def test_default_entry_import_cannot_fall_back_to_direct_host_launch(self):
+        self.manager.servers['first']['managed']=True
+        self.manager.config['gateway_default_enabled']=True
+        self.assertEqual(self.manager.launch('first')[0],409)
+        self.assertFalse(self.manager.status(self.manager.servers['first'])['can_start'])
+        self.popen.assert_not_called()
+
     def test_same_port_concurrent_launches_only_create_one_process(self):
         gate = threading.Barrier(12)
 

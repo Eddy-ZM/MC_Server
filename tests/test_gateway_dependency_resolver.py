@@ -266,5 +266,40 @@ class ExistingDependencyTests(unittest.TestCase):
         (self.mods/'no-metadata.jar').write_bytes(jar(loader='unknown'))
         self.assertRaises(resolver.DependencyResolutionError,resolver.ensure_dependency_absent,self.manifest,'example_lib')
 
+    def test_hash_pinned_owned_support_without_mod_metadata_does_not_block(self):
+        import gateway_components as components
+        data=jar(loader='unknown');path=self.mods/'name-is-not-evidence.jar';path.write_bytes(data)
+        digest=hashlib.sha256(data).hexdigest()
+        for role in ('backend_support','backend_bridge'):
+            with self.subTest(role=role),mock.patch.object(components,'_PINNED',{digest:{'sha256':digest,'role':role}}):
+                self.assertTrue(resolver.ensure_dependency_absent(self.manifest,'example_lib'))
+        with mock.patch.object(components,'_PINNED',{digest:{'sha256':digest,'role':'proxy'}}):
+            self.assertRaises(resolver.DependencyResolutionError,resolver.ensure_dependency_absent,self.manifest,'example_lib')
+
+    def test_modified_owned_library_cannot_pass_by_filename(self):
+        import gateway_components as components
+        data=jar(loader='unknown');path=self.mods/'mixin-pinned-name.jar';path.write_bytes(data+b'modified')
+        digest=hashlib.sha256(data).hexdigest()
+        with mock.patch.object(components,'_PINNED',{digest:{'sha256':digest,'role':'backend_support'}}):
+            self.assertRaises(resolver.DependencyResolutionError,resolver.ensure_dependency_absent,self.manifest,'example_lib')
+
+    def test_pinned_artifact_with_actual_mod_metadata_still_blocks_duplicate_id(self):
+        import gateway_components as components
+        data=jar(version='0.1.0');(self.mods/'owned-bridge.jar').write_bytes(data)
+        digest=hashlib.sha256(data).hexdigest()
+        with mock.patch.object(components,'_PINNED',{digest:{'sha256':digest,'role':'backend_bridge'}}):
+            self.assertRaisesRegex(resolver.DependencyResolutionError,'已安装',resolver.ensure_dependency_absent,self.manifest,'example_lib')
+
+    def test_pinned_artifact_with_present_but_invalid_metadata_is_not_ignored(self):
+        import gateway_components as components
+        for name,raw in (('fabric.mod.json','broken metadata'),('META-INF/mods.toml',''),('META-INF/neoforge.mods.toml','')):
+            with self.subTest(name=name):
+                output=io.BytesIO()
+                with zipfile.ZipFile(output,'w') as archive:archive.writestr(name,raw)
+                data=output.getvalue();(self.mods/'owned-support.jar').write_bytes(data)
+                digest=hashlib.sha256(data).hexdigest()
+                with mock.patch.object(components,'_PINNED',{digest:{'sha256':digest,'role':'backend_support'}}):
+                    self.assertRaises(resolver.DependencyResolutionError,resolver.ensure_dependency_absent,self.manifest,'example_lib')
+
 
 if __name__=='__main__':unittest.main()

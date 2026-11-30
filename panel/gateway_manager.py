@@ -23,6 +23,7 @@ from external import canonical, psutil
 from gateway_security import GatewayError, ControlVerifier, plain, read, encode, replace, digest
 from rcon_shutdown import send_rcon, parse_player_count, PlayersOnlineError, SAFETY_MESSAGE, SAFETY_TITLE, WARN_ONE, WARN_TEN
 from world_store import WorldStore
+from gateway_backend_lifecycle import BackendLifecycle
 
 LOG=logging.getLogger('mc-start')
 KEY=re.compile('[a-z0-9-]{1,40}')
@@ -46,7 +47,7 @@ def process_state(record):
     except (psutil.Error,OSError,KeyError,ValueError):return None
 
 
-class GatewayManager:
+class GatewayManager(BackendLifecycle):
     def __init__(self, manager, shutdowns, action_lock, base, *, runtime_root=None,
                  state_root=None, components=None, clock=time.time, port_check=None, backup_root=None):
         self.manager,self.shutdowns,self.action_lock=manager,shutdowns,action_lock
@@ -59,6 +60,7 @@ class GatewayManager:
         self.clock,self.port_check=clock,port_check
         self.components=components
         self.lock=threading.RLock();self.groups={};self.children={};self.jobs={};self.hearts={}
+        self.backend_threads={}
         self._last_inventory=0
         self.verifier=ControlVerifier(clock);self.error=None
         self._bytes=None
@@ -129,6 +131,9 @@ class GatewayManager:
         root=self.runtime_root/key
         if (root/UPGRADE_JOURNAL).exists():
             recover_prepared_upgrade(root,group['manifest_sha256'],guard=lambda:self._all_stopped(group))
+        from gateway_runtime_integrity import JOURNAL, recover_runtime_integrity
+        if (root/JOURNAL).exists():
+            recover_runtime_integrity(root,group['manifest_sha256'],guard=lambda:self._all_stopped(group))
         path=plain(self.runtime_root/key/'gateway-group.json',exists=True,directory=False)
         raw=read(path)
         if hashlib.sha256(raw).hexdigest()!=group['manifest_sha256']:
@@ -136,7 +141,18 @@ class GatewayManager:
         result=json.loads(raw)
         if result.get('group_id')!=key or result.get('group_root')!=str(self.runtime_root/key):
             raise GatewayError('入口实例身份不匹配')
+        if result.get('source_managed',False) is not (self._entry(key).get('managed') is True):
+            raise GatewayError('入口隔离登记与原服务器不一致，请联系管理员；不会以普通进程启动导入内容')
+        if not group.get('sync_pending') and self._all_stopped(group):
+            result=self._upgrade_runtime_log_integrity(key,result)
         return result
+
+    def _upgrade_runtime_log_integrity(self,key,manifest):
+        from gateway_runtime_integrity import is_runtime_log, upgrade_runtime_integrity
+        if not any(is_runtime_log(name) for value in manifest['instances'].values() for name in value.get('launch_integrity',{})):
+            return manifest
+        return upgrade_runtime_integrity(manifest,guard=lambda:self._all_stopped(self.groups[key]),
+            commit=lambda updated:self._commit_dependency_manifest(key,updated))
 
     def _commit_dependency_manifest(self,key,manifest):
         group=self.groups[key];old=group['manifest_sha256']
@@ -163,6 +179,7 @@ class GatewayManager:
             return dict(self._manifest(key)['catalog_entry'])
 
     def _all_stopped(self,group):
+        if group.get('backend_pending'):return False
         if not all(process_state(item) is False for item in group.get('processes',{}).values()):return False
         root=group.get('root')
         if not root:return True
@@ -202,7 +219,9 @@ class GatewayManager:
             stopped=self._all_stopped(group)
             source_stopped=self._source_stopped(key) if not enabled else True
             if enabled and not stopped and status!='failed':
-                status='stopping' if group.get('shutdown',{}).get('status')=='stopping' else ('running' if self._proxy_alive(group) is True else 'enabled')
+                status='stopping' if group.get('shutdown',{}).get('status')=='stopping' else (
+                    'running' if self._proxy_alive(group) is True and self._busy_port(entry['port']) else 'starting')
+            if group.get('backend_repair') and status not in {'failed','stopping'}:status='preparing'
             result={'id':key,'status':status,'enabled':enabled,'is_admin':bool(is_admin),
                     'public_address':self._public_address(entry),
                     'can_prepare':bool(is_admin and source_stopped and not enabled and not group.get('manifest_sha256') and status not in BUSY and stopped and not self.error),
@@ -255,7 +274,8 @@ class GatewayManager:
             if action=='enable':
                 if group.get('status')!='prepared' or group.get('enabled') or not self._source_stopped(key):
                     return 409,{'error':'请先准备入口，并等待原服务器完全关闭'}
-                if any(other.get('enabled') and self.manager.servers.get(other_key,{}).get('port')==entry['port']
+                if any(other.get('enabled') and (not self.manager.config.get('gateway_default_enabled',False) or not self._all_stopped(other))
+                       and self.manager.servers.get(other_key,{}).get('port')==entry['port']
                        for other_key,other in self.groups.items() if other_key!=key):
                     return 409,{'error':'同端口已有其他整合包入口，请先停用它'}
                 self._manifest(key)
@@ -263,10 +283,12 @@ class GatewayManager:
                     import gateway_instances
                     if not gateway_instances.source_matches(self._manifest(key),entry):
                         return 409,{'error':'原服存档或组件已更新，请备份移除旧副本后重新准备，避免使用过期进度'}
-                group.update(enabled=True,status='enabled',reason='入口使用独立副本，原服和原档保留。')
+                group.update(enabled=True,entry_requested=True,status='enabled',reason='入口使用独立副本，原服和原档保留。')
                 self._save();return 200,{'message':'存档入口已启用，点击启动服务器即可启动入口。'}
             if action=='disable':
-                group.update(enabled=False,status='prepared',reason='已返回原服务端；入口副本的游戏进度已保留。')
+                if entry.get('managed') and self.manager.config.get('gateway_default_enabled'):
+                    return 409,{'error':'导入服务器统一使用正版存档入口，不能切换为直连模式。'}
+                group.update(enabled=False,entry_requested=False,status='prepared',reason='已返回原服务端；入口副本的游戏进度已保留。')
                 self._save();return 200,{'message':'入口已停用，独立存档副本仍保留。'}
             if action=='remove':return self._remove(key)
             return 400,{'error':'入口操作无效'}
@@ -360,8 +382,9 @@ class GatewayManager:
         from gateway_instances import InstanceError
         from world_store import WorldError
         from gateway_legacy_support import LegacySupportError
+        from gateway_runtime_integrity import RuntimeIntegrityError
         text='操作未完成，请重试或联系主机管理员检查。'
-        if isinstance(error,(GatewayError,ComponentError,InstanceError,WorldError,LegacySupportError)):
+        if isinstance(error,(GatewayError,ComponentError,InstanceError,WorldError,LegacySupportError,RuntimeIntegrityError)):
             candidate=str(error)
             group=self.groups.get(key,{})
             private=[group.get('control_secret'),group.get('forwarding_secret')]
@@ -399,17 +422,8 @@ class GatewayManager:
             if digest(target)!=item['sha256']:raise GatewayError('入口组件复制校验失败')
             hashes[relative]=item['sha256']
         group=self.groups[key];entry=self._entry(key)
-        lines=['config-version = "2.7"','bind = "'+self._public_address(entry)+'"',
-               'motd = "Minecraft World Selector"','online-mode = true','force-key-authentication = true',
-               'player-info-forwarding-mode = "'+manifest['forwarding']+'"',
-               'forwarding-secret-file = "forwarding.secret"','announce-forge = true',
-               '[servers]']
-        for instance in manifest['instances'].values():
-            lines.append(instance['server_name']+' = "127.0.0.1:'+str(instance['port'])+'"')
-        lines.extend(['try = ["lobby"]','[forced-hosts]','"'+self._public_address(entry).rsplit(':',1)[0]+'" = ["lobby"]',
-                      '[advanced]','login-ratelimit = 0','bungee-plugin-message-channel = true',
-                      'show-ping-requests = false','[query]','enabled = false',''])
-        config='\n'.join(lines).encode('utf-8')
+        group['prejoin_selection']=self._prejoin_available()
+        config=self._proxy_config_bytes(key,manifest)
         for path,value in ((root/'velocity.toml',config),(root/'forwarding.secret',(forwarding+'\n').encode('ascii'))):
             current=read(path)
             if current not in (None,value):raise GatewayError('入口配置目标已改变，未覆盖')
@@ -418,7 +432,7 @@ class GatewayManager:
         certificate=plain(self.base/'certificate.pem',exists=True,directory=False)
         selector_config=encode({'schema':1,'group_id':key,'endpoint_base':'https://127.0.0.1:'+str(self.manager.config['port']),
                    'shared_secret':control,'certificate_path':str(certificate),'lobby_server':'lobby',
-                   'request_timeout_seconds':10,'start_timeout_seconds':180})
+                   'request_timeout_seconds':10,'start_timeout_seconds':600,'prejoin_enabled':group['prejoin_selection']})
         current=read(selector/'config.json')
         if current not in (None,selector_config):raise GatewayError('入口控制配置已改变，未覆盖')
         if current is None:replace(selector/'config.json',selector_config,None)
@@ -427,6 +441,36 @@ class GatewayManager:
         info={'java':self._proxy_java(),'cwd':str(root),'hashes':hashes,'config_sha256':hashlib.sha256(config).hexdigest(),
               'selector_sha256':digest(selector/'config.json'),'secret_sha256':digest(root/'forwarding.secret')}
         with self.lock:group['proxy']=info
+
+    def _proxy_config_bytes(self,key,manifest):
+        entry=self._entry(key)
+        prejoin=bool(self.groups[key].get('prejoin_selection'))
+        lines=['config-version = "2.8"','bind = "'+self._public_address(entry)+'"',
+               'motd = "Minecraft World Selector"','online-mode = true','force-key-authentication = true',
+               'player-info-forwarding-mode = "'+manifest['forwarding']+'"',
+               'forwarding-secret-file = "forwarding.secret"','announce-forge = true',
+               '[servers]']
+        for instance in manifest['instances'].values():
+            lines.append(instance['server_name']+' = "127.0.0.1:'+str(instance['port'])+'"')
+        lines.extend(['try = []' if prejoin else 'try = ["lobby"]','[forced-hosts]'])
+        if not prejoin:lines.append('"'+self._public_address(entry).rsplit(':',1)[0]+'" = ["lobby"]')
+        lines.extend(['[advanced]','login-ratelimit = 0','bungee-plugin-message-channel = true',
+                      'show-ping-requests = false','[query]','enabled = false',
+                      '[packet-limiter]','interval = 7','packets-per-second = -1','bytes-per-second = -1',
+                      'decompressed-bytes-per-second = 5242880',''])
+        return '\n'.join(lines).encode('utf-8')
+
+    def _prejoin_available(self):
+        path=self.base/'gateway-selector.json'
+        raw=read(path)
+        if not raw:return False
+        try:metadata=json.loads(raw)
+        except ValueError:raise GatewayError('入口选档组件版本记录无效，请联系管理员')
+        enabled=metadata.get('prejoin_selection') is True or 'prejoin_selection' in metadata.get('features',[])
+        if enabled and (metadata.get('schema')!=1 or metadata.get('protocol')!=1 or
+                        digest(self.base/'gateway-selector.jar')!=metadata.get('sha256')):
+            raise GatewayError('入口选档组件校验失败，请联系管理员')
+        return enabled
 
     def _remove(self,key):
         group=self.groups[key]
@@ -493,8 +537,10 @@ class GatewayManager:
             group=self.groups[key];identifier='proxy' if kind=='proxy' else 'lobby'
             record=group.get('startup_logs',{}).get(identifier)
             if group.get('launch_id') and not record:return None
-            relative=Path('proxy/gateway-console.log') if kind=='proxy' else Path('instances/lobby/logs/gateway-console.log')
-            path=plain(self.runtime_root/key/relative,exists=True,directory=False)
+            if kind=='proxy':path=plain(self.runtime_root/key/'proxy/gateway-console.log',exists=True,directory=False)
+            else:
+                from gateway_instances import instance_log_path
+                path=plain(instance_log_path(self._manifest(key),'lobby'),exists=True,directory=False)
             with path.open('rb') as stream:
                 size=stream.seek(0,os.SEEK_END)
                 offset=record.get('offset',0) if isinstance(record,dict) else 0
@@ -580,6 +626,8 @@ class GatewayManager:
                 return reply(state='unknown',label='检测到未登记的入口实例进程，请在主机检查',can_start=False,can_stop=False)
             proxy=self._proxy_alive(group)
             plan=group.get('shutdown',{})
+            if not active and self._busy_port(self._entry(key)['port']):
+                return reply(state='blocked',label='同端口的其他服务器或入口正在运行',can_start=False,can_stop=False)
             if group.get('status')=='failed':
                 failure=self._public_failure(group)
                 return reply(state='failed',label=failure['message'] if failure else '入口启动未完成，请查看入口日志。',
@@ -611,11 +659,15 @@ class GatewayManager:
             for identifier,record in group.get('processes',{}).items():
                 if identifier!='proxy' and process_state(record) is not False:
                     active+=int(manifest['instances'].get(identifier,{}).get('memory_mb',6144))*1024**2
+            for identifier in group.get('backend_pending',{}):
+                if process_state(group.get('processes',{}).get(identifier)) is False:
+                    active+=int(manifest['instances'].get(identifier,{}).get('memory_mb',6144))*1024**2
         return memory.available>=required+1024**3 and active+required+2*1024**3<=memory.total*.85
 
     def _spawn_backend(self,key,identifier,manifest):
         group=self.groups[key];instance=manifest['instances'].get(identifier)
         if instance is None:raise GatewayError('指定存档实例尚未准备')
+        if identifier in group.get('backend_pending',{}):return
         previous=group.get('processes',{}).get(identifier)
         if process_state(previous) is not False:return
         if not self._memory_available(instance):raise GatewayError('内存不足，暂未启动新的存档实例')
@@ -623,9 +675,70 @@ class GatewayManager:
             raise GatewayError('内部端口已被占用，未启动重复实例')
         import gateway_instances
         if identifier=='lobby':self._sync_lobby_whitelist(key,manifest,reload_live=False)
-        self._remember_log_offset(key,identifier,Path(instance['cwd'])/'logs/gateway-console.log')
+        self._remember_log_offset(key,identifier,gateway_instances.instance_log_path(manifest,identifier))
+        if manifest.get('source_managed'):
+            self._start_isolated_backend(key,identifier,manifest)
+            return
         process=gateway_instances.launch_instance(manifest,identifier)
         self._record_process(key,dict(instance,id=identifier),process,kind='backend')
+        if identifier!='lobby' and hasattr(self,'track_backend_startup'):self.track_backend_startup(key,identifier)
+
+    def _start_isolated_backend(self,key,identifier,manifest):
+        group=self.groups[key];generation=uuid.uuid4().hex
+        group.setdefault('backend_pending',{})[identifier]={'generation':generation,'at':self.clock()}
+        self._save()
+        def supervisor(record):
+            with self.lock:
+                pending=self.groups.get(key,{}).get('backend_pending',{}).get(identifier)
+                if pending and pending['generation']==generation:
+                    pending['supervisor']=record;self._save()
+        def run():
+            from gateway_isolation import launch, GatewayStartupPending
+            try:
+                process=launch(manifest,identifier,generation=generation,on_supervisor=supervisor)
+                with self.action_lock,self.lock:
+                    pending=self.groups.get(key,{}).get('backend_pending',{}).get(identifier)
+                    if not pending or pending['generation']!=generation:return
+                    self._record_process(key,dict(manifest['instances'][identifier],id=identifier),process,kind='backend')
+                    self._complete_backend_pending(key,identifier)
+                    if identifier!='lobby' and hasattr(self,'track_backend_startup'):self.track_backend_startup(key,identifier)
+            except GatewayStartupPending:
+                LOG.info('Isolated gateway startup still pending id=%s world=%s',key,identifier)
+            except Exception:
+                # Recovery must establish that no supervisor can launch late
+                # before clearing this durable reservation.
+                LOG.exception('Isolated gateway startup incomplete id=%s world=%s',key,identifier)
+                with self.lock:
+                    pending=group.get('backend_pending',{}).get(identifier)
+                    if pending and pending['generation']==generation:
+                        pending['error']=True;self._save()
+        thread=threading.Thread(target=run,daemon=True)
+        self.backend_threads[(key,identifier)]=thread;thread.start()
+
+    def _recover_isolated_backends(self,key):
+        group=self.groups[key]
+        for identifier in list(group.get('backend_pending',{})):
+            thread=self.backend_threads.get((key,identifier))
+            if thread and thread.is_alive():continue
+            from gateway_isolation import recover
+            result=recover(self._manifest(key),identifier)
+            if isinstance(result,dict):continue
+            if result is None:
+                self._complete_backend_pending(key,identifier)
+                if hasattr(self,'backend_failure'):self.backend_failure(key,identifier,'隔离存档实例未能启动，请联系管理员。')
+            else:
+                manifest=self._manifest(key)
+                self._record_process(key,dict(manifest['instances'][identifier],id=identifier),result,kind='backend')
+                self._complete_backend_pending(key,identifier)
+                if identifier!='lobby' and hasattr(self,'track_backend_startup'):self.track_backend_startup(key,identifier)
+
+    def _complete_backend_pending(self,key,identifier):
+        pending=self.groups[key].setdefault('backend_pending',{})
+        old=pending.pop(identifier)
+        try:self._save()
+        except Exception:
+            pending[identifier]=old
+            raise
 
     def _sync(self,key):
         import gateway_instances
@@ -668,14 +781,19 @@ class GatewayManager:
         if not group.get('sync_pending'):return
         if not self._all_stopped(group):raise GatewayError('请先完全停止入口，再恢复实例同步')
         gateway_instances.recover_group_sync(self.runtime_root/key,guard=lambda:self._all_stopped(group))
+        from gateway_runtime_integrity import JOURNAL, recover_runtime_integrity
+        if (self.runtime_root/key/JOURNAL).exists():
+            recover_runtime_integrity(self.runtime_root/key,group['manifest_sha256'],guard=lambda:self._all_stopped(group))
         checksum=digest(self.runtime_root/key/'gateway-group.json')
         if checksum not in {group.get('manifest_sha256'),group.get('sync_expected_sha256')}:
             raise GatewayError('入口同步恢复与手动修改冲突，全部文件已保留')
-        manifest=gateway_instances.load_manifest(self.runtime_root/key,verify_files=True)
-        info=group['proxy'];current=digest(Path(info['cwd'])/'velocity.toml')
-        if current not in {info.get('config_sha256'),group.get('sync_proxy_sha256')}:
-            raise GatewayError('入口配置在恢复期间被修改，全部文件已保留')
-        info['config_sha256']=current
+        manifest=gateway_instances.load_manifest(self.runtime_root/key,verify_files=False)
+        if checksum!=group['manifest_sha256']:
+            self._commit_dependency_manifest(key,manifest)
+        manifest=self._upgrade_runtime_log_integrity(key,manifest)
+        gateway_instances.validate_prepared_group(manifest,verify_files=True)
+        checksum=digest(self.runtime_root/key/'gateway-group.json')
+        self._verified_proxy_config(key,(group.get('sync_proxy_sha256'),))
         self._refresh_proxy_servers(key,manifest)
         group.update(manifest_sha256=checksum,sync_pending=False)
         group.pop('sync_expected_sha256',None);group.pop('sync_proxy_sha256',None)
@@ -683,15 +801,27 @@ class GatewayManager:
 
     def _refresh_proxy_servers(self,key,manifest):
         info=self.groups[key]['proxy'];path=Path(info['cwd'])/'velocity.toml'
+        self._verified_proxy_config(key)
         raw=read(path)
         if hashlib.sha256(raw).hexdigest()!=info['config_sha256']:raise GatewayError('入口配置已被其他程序修改')
-        text=raw.decode('utf-8');before,tail=text.split('[servers]\n',1)
-        _,after=tail.split('[advanced]\n',1)
-        servers=''.join(item['server_name']+' = "127.0.0.1:'+str(item['port'])+'"\n' for item in manifest['instances'].values())
-        new=(before+'[servers]\n'+servers+'try = ["lobby"]\n[forced-hosts]\n"'+self._public_address(self._entry(key)).rsplit(':',1)[0]+'" = ["lobby"]\n[advanced]\n'+after).encode('utf-8')
+        new=self._proxy_config_bytes(key,manifest)
         if self.groups[key].get('sync_pending'):
             self.groups[key]['sync_proxy_sha256']=hashlib.sha256(new).hexdigest();self._save()
         replace(path,new,raw);info['config_sha256']=hashlib.sha256(new).hexdigest()
+
+    def _verified_proxy_config(self,key,additional_hashes=()):
+        from gateway_proxy_config import recognized_velocity_rewrite
+        info=self.groups[key]['proxy'];raw=read(Path(info['cwd'])/'velocity.toml')
+        if not any(recognized_velocity_rewrite(raw,value) for value in (info.get('config_sha256'),*additional_hashes)):
+            raise GatewayError('入口配置与已登记的安全配置不一致，请联系管理员')
+        checksum=hashlib.sha256(raw).hexdigest()
+        if checksum!=info.get('config_sha256'):
+            old=info.get('config_sha256');info['config_sha256']=checksum
+            try:self._save()
+            except Exception:
+                info['config_sha256']=old
+                raise
+        return checksum
 
     def launch(self,key,*,_repair_retry=False):
         with self.action_lock,self.manager.lock,self.lock:
@@ -699,29 +829,47 @@ class GatewayManager:
             if not group.get('enabled'):return 409,{'error':'存档入口尚未启用'}
             if group.get('status') in BUSY:return 409,{'error':'入口正在准备或修复依赖，请等待任务完成'}
             if not self._all_stopped(group):return 409,{'error':'入口或存档实例已启动，请勿重复点击'}
+            if any(other_key!=key and self.manager.servers.get(other_key,{}).get('port')==self._entry(key)['port']
+                   and not self._all_stopped(other) for other_key,other in self.groups.items()):
+                return 409,{'error':'同端口的其他整合包正在启动或运行，请先完全关闭它'}
             if self._busy_port(self._entry(key)['port']):return 409,{'error':'公开入口端口已被占用，未修改原服'}
             if group.get('shutdown',{}).get('status') in {'scheduled','stopping'}:
                 return 409,{'error':'当前有待完成的入口关服计划'}
+            group.pop('shutdown',None)
             group.update(launch_id=uuid.uuid4().hex,launch_started_at=self.clock(),launch_monitoring=True,startup_logs={})
             if not _repair_retry:
                 group.pop('failure',None);group['repair_history']=[]
+                for name in ('failed_worlds','backend_startups','backend_repair','backend_repair_history'):group.pop(name,None)
             try:
+                group['prejoin_selection']=self._prejoin_available()
                 self._upgrade_legacy_dependencies(key)
                 manifest=self._sync(key)
-                self._spawn_backend(key,'lobby',manifest)
-            except Exception:
-                self._launch_failure(key,'lobby','大厅启动失败，请查看入口日志并检查组件、内存和端口。')
+                if group['prejoin_selection']:self._spawn_proxy(key)
+                else:self._spawn_backend(key,'lobby',manifest)
+            except Exception as error:
+                detail=self._preparation_error(key,'start',error).removeprefix('准备失败：')
+                title='存档入口启动失败' if group.get('prejoin_selection') else '大厅启动失败'
+                message=title+'：'+detail if re.search('[\u4e00-\u9fff]',detail) else title+'，请查看入口日志并检查组件、内存和端口。'
+                self._launch_failure(key,'proxy' if group.get('prejoin_selection') else 'lobby',message)
                 raise
-            group.update(launch_requested=True,used=True,status='enabled',reason='正在启动独立大厅；就绪后开放入口。')
+            group.update(launch_requested=not group['prejoin_selection'],used=True,
+                         status='running' if group['prejoin_selection'] else 'enabled',
+                         reason='入口已启动，连接时选择存档后直接进入世界。' if group['prejoin_selection'] else '正在启动独立大厅；就绪后开放入口。')
             self._save()
-            return 202,{'message':'正在启动存档入口大厅，请稍候。','launch_id':group['launch_id']}
+            return 202,{'message':'正在启动存档选择入口，请稍候。' if group['prejoin_selection'] else '正在启动存档入口大厅，请稍候。','launch_id':group['launch_id']}
 
     def _spawn_proxy(self,key):
         group=self.groups[key];info=group['proxy'];root=plain(Path(info['cwd']),exists=True,directory=True)
         if self._proxy_alive(group) is not False:return
         if self._busy_port(self._entry(key)['port']):raise GatewayError('公开入口端口已被占用')
+        artifact=self.base/'gateway-selector.jar';metadata=self.base/'gateway-selector.json'
+        if artifact.exists() and metadata.exists():
+            from gateway_selector_upgrade import upgrade_selector
+            upgrade_selector(info,artifact,json.loads(read(metadata)),guard=lambda:self._proxy_alive(group) is False,
+                commit=lambda updated:self._save())
         for relative,expected in info['hashes'].items():
             if digest(root/relative)!=expected:raise GatewayError('入口组件文件已改变，拒绝启动')
+        self._verified_proxy_config(key)
         if digest(root/'velocity.toml')!=info['config_sha256'] or digest(root/'plugins/world-selector/config.json')!=info['selector_sha256']:
             raise GatewayError('入口配置已改变，拒绝启动')
         if digest(root/'forwarding.secret')!=info['secret_sha256']:raise GatewayError('入口转发验证文件已改变')
@@ -782,6 +930,7 @@ class GatewayManager:
 
     def _online_total(self,key):
         group=self.groups[key];total=0
+        if group.get('backend_pending'):raise GatewayError('隔离存档实例仍在启动，暂不能确认全部玩家人数')
         proxy_state=self._proxy_alive(group)
         if proxy_state is None:raise GatewayError('入口代理进程身份待确认，未发送关服命令')
         for identifier,record in group.get('processes',{}).items():
@@ -804,6 +953,7 @@ class GatewayManager:
         with self.action_lock,self.manager.lock,self.lock:
             group=self.groups.get(key)
             if not group or not group.get('enabled'):return 409,{'error':'入口未启用'}
+            if group.get('backend_pending'):return 409,{'code':'backend_preparing','error':'存档实例仍在启动，请等待启动完成后关服。'}
             if group.get('shutdown',{}).get('status') in {'scheduled','stopping'}:
                 return 202,self.shutdown_snapshot(key)
             try:
@@ -825,6 +975,7 @@ class GatewayManager:
         with self.action_lock,self.lock:
             group=self.groups.get(key,{})
             if not group.get('enabled'):return
+            if group.get('backend_pending'):self._recover_isolated_backends(key)
             if group.get('launch_requested'):
                 state=process_state(group.get('processes',{}).get('lobby'))
                 if state is False:
@@ -841,14 +992,18 @@ class GatewayManager:
                             self._launch_failure(key,'proxy','入口代理启动失败，请查看入口日志并检查端口和组件。')
                             LOG.exception('Gateway proxy startup failed id=%s',key)
             elif group.get('launch_monitoring') and group.get('shutdown',{}).get('status') not in {'stopping','completed'}:
-                for identifier,kind,title in (('lobby','lobby','大厅'),('proxy','proxy','入口代理')):
+                watched=(('proxy','proxy','入口代理'),) if group.get('prejoin_selection') else (('lobby','lobby','大厅'),('proxy','proxy','入口代理'))
+                for identifier,kind,title in watched:
                     if process_state(group.get('processes',{}).get(identifier)) is False:
                         self._launch_failure(key,kind,title+'进程意外退出，请查看入口日志。')
                         break
+            self.tick_backends(key)
             plan=group.get('shutdown',{})
             if plan.get('status')=='scheduled':
                 remaining=plan['deadline']-self.clock()
                 if remaining<=0:
+                    if group.get('backend_pending'):
+                        plan.update(status='cancelled',code='backend_preparing',message='存档实例仍在启动，已取消关服计划，请稍后重试。');self._save();return
                     if self._online_total(key)>0:
                         plan.update(status='cancelled',code='players_online',message=SAFETY_MESSAGE);self._save();return
                     plan.update(status='stopping',message='正在保存并关闭全部存档实例',sent_at=self.clock());self._save()
@@ -899,6 +1054,25 @@ class GatewayManager:
                             plan.update(status='failed',message='入口关服暂未完成，请在主机检查；不会强制结束进程')
                         try:self._save()
                         except Exception:LOG.exception('Gateway lifecycle state could not be saved')
+            if self.manager.config.get('gateway_default_enabled',False):
+                for key in list(self.manager.servers):
+                    try:self._apply_default_entry(key)
+                    except Exception:LOG.exception('Default gateway preparation incomplete id=%s',key)
+
+    def _apply_default_entry(self,key):
+        with self.action_lock,self.manager.lock,self.lock:
+            group=self.groups.get(key)
+            if not group or group.get('entry_requested') is False or group.get('enabled') or self.error:return
+            if self.clock()-group.get('default_entry_checked_at',-1000)<30:return
+            group['default_entry_checked_at']=self.clock()
+            group['entry_requested']=True
+            if group.get('status')=='unprepared' and group.get('plan',{}).get('status')=='candidate':
+                if self._source_stopped(key) and self._all_stopped(group):self.action(key,'prepare')
+            elif group.get('status')=='prepared' and self._all_stopped(group):
+                code,value=self.action(key,'enable')
+                if code!=200 and isinstance(value.get('error'),str):
+                    group['reason']='自动启用入口未完成：'+value['error']+'。请联系管理员。'
+                    self._save()
 
     def _allowed_uuid(self,key,identifier,identity):
         manifest=self._manifest(key)
@@ -959,13 +1133,13 @@ class GatewayManager:
                 seen=set();players=[]
                 for item in payload['players']:
                     identity=self._validate_player(item,{'uuid','name','server_name'})
-                    if identity in seen or not re.fullmatch(r'lobby|world-[1-9][0-9]{0,6}',str(item['server_name'])):
+                    if identity in seen or not re.fullmatch(r'lobby|pending-selection|world-[1-9][0-9]{0,6}',str(item['server_name'])):
                         return 400,{'error':'入口玩家状态无效'}
                     seen.add(identity);players.append({'uuid':identity,'name':item['name'],'server_name':item['server_name']})
                 self.hearts[key]={'at':self.clock(),'players':players}
                 plan=group.get('shutdown',{})
                 backends_stopped=all(process_state(value) is False for name,value in group.get('processes',{}).items() if name!='proxy')
-                stop=bool(plan.get('status')=='stopping' and backends_stopped and not players)
+                stop=bool(plan.get('status')=='stopping' and backends_stopped and not group.get('backend_pending') and not players)
                 return 200,{'ok':True,'stop_proxy':stop}
             expected={'uuid','name'}|({'world_id'} if action=='ensure' else {'server_name'} if action=='authorize' else set())
             identity=self._validate_player(payload,expected)
@@ -985,6 +1159,7 @@ class GatewayManager:
                 return 200,{'allowed':True,'lobby_server':'lobby','default_world_id':catalog['current_id'],'worlds':worlds}
             if action=='authorize':
                 name=payload['server_name'];identifier='lobby' if name=='lobby' else name[6:] if re.fullmatch('world-[1-9][0-9]{0,6}',str(name)) else None
+                if identifier=='lobby' and group.get('prejoin_selection'):return 403,{'allowed':False}
                 allowed=bool(identifier and identifier in manifest['instances'] and self._allowed_uuid(key,identifier,identity))
                 return (200 if allowed else 403),{'allowed':allowed}
             if action=='ensure':
@@ -992,6 +1167,9 @@ class GatewayManager:
                 if not isinstance(identifier,str) or not WORLD.fullmatch(identifier) or identifier not in manifest['instances']:
                     return 404,{'error':'该存档实例不存在'}
                 if not self._allowed_uuid(key,identifier,identity):return 403,{'error':'该账号不在此存档白名单中'}
+                if group.get('status') in BUSY:return 202,{'ready':False,'state':'repairing'}
+                decision=self.can_ensure_backend(key,identifier)
+                if decision is not None:return decision
                 self._spawn_backend(key,identifier,manifest)
                 try:self._backend_online(key,identifier)
                 except (ValueError,OSError):return 202,{'ready':False,'state':'starting','retry_after':2}
@@ -1005,7 +1183,8 @@ class GatewayManager:
             paths=[('入口代理',root/'gateway-console.log')]
             manifest=self._manifest(key);secrets_to_hide=[group.get('control_secret'),group.get('forwarding_secret')]
             for identifier,instance in manifest['instances'].items():
-                paths.append(('大厅' if identifier=='lobby' else '存档 #'+identifier,Path(instance['cwd'])/'logs'/'gateway-console.log'))
+                from gateway_instances import instance_log_path
+                paths.append(('大厅' if identifier=='lobby' else '存档 #'+identifier,instance_log_path(manifest,identifier)))
                 secrets_to_hide.append(instance.get('rcon_password'))
             from log_encoding import decode_log_bytes
             from panel import format_log_dates

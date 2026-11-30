@@ -266,13 +266,13 @@ function environment(){
       assert.ok(!env.$('import-detail-stage').textContent.includes('OLD RESULT'));
     }
   });
-  await test('observed completion shows once for three seconds and is not replayed by polling or relogin',async()=>{
+  await test('observed completion shows once for five seconds and is not replayed by polling or relogin',async()=>{
     for(const status of ['ready','failed','interrupted']){
       const env=environment();await env.track({status:'analyzing'});
       env.job={...env.job,status,message:'NEW RESULT'};env.jobs=[env.job];
       await env.refresh();
       assert.equal(env.$('notice-banner').hidden,false);assert.match(env.$('notice-text').textContent,/NEW RESULT/);
-      env.fireTimer(3000);assert.equal(env.$('notice-banner').hidden,true);
+      env.fireTimer(5000);assert.equal(env.$('notice-banner').hidden,true);
       await env.refresh();assert.equal(env.$('notice-banner').hidden,true);
       env.panel.setAuthenticated(false);await env.login();assert.equal(env.$('notice-banner').hidden,true);
     }
@@ -281,7 +281,7 @@ function environment(){
     const env=environment();await env.track();env.routes.set(`/api/imports/${ID}`,()=>response({error:'fixture unavailable'},503));
     await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);
     assert.equal(env.$('import-message').hidden,true);assert.equal(env.$('import-message').textContent,'');
-    env.fireTimer(3000);await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,true);
+    env.fireTimer(5000);await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,true);
     env.routes.delete(`/api/imports/${ID}`);await env.$('import-refresh').onclick();
     env.routes.set(`/api/imports/${ID}`,()=>response({error:'fixture unavailable'},503));
     await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);

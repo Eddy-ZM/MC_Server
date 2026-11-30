@@ -93,6 +93,11 @@ def validate_request(java, arguments, cwd, mode='test'):
             raise SandboxUnavailable('The imported server containment marker is invalid')
         if not config.get('production_firewall_verified'):
             raise SandboxUnavailable('Production network containment has not been verified')
+    elif mode=='gateway':
+        # The owner-private gateway state, source registration and exact copied
+        # launch plan are checked again in the independent supervisor and here.
+        from gateway_isolation import validate_gateway_request
+        validate_gateway_request(java,arguments,cwd,config=config)
     else:
         raise SandboxUnavailable('Unsupported isolated execution mode')
     if not isinstance(arguments,(list,tuple)) or len(arguments)>128 or any(not isinstance(arg,str) or '\x00' in arg or len(arg)>32768 for arg in arguments):
@@ -279,6 +284,19 @@ def prepare_server_profile(cwd, java=None):
         if sid:api.a.FreeSid(sid)
 
 
+def prepare_gateway_profile(cwd,java,arguments):
+    """Create only the verified copied instance's profile; execute nothing."""
+    _,java,cwd,_=validate_request(java,arguments,cwd,'gateway')
+    api=_Api();sid=None;name=profile_name(cwd,'gateway')
+    try:
+        sid,sid_string=_create_profile(api,name)
+        _grant_profile_access(api,sid_string,java,cwd)
+        return {'backend':'windows-appcontainer-v1','profile':name,'sid':sid_string,
+                'server_path':str(cwd),'loopback_inbound_requires_broker':True}
+    finally:
+        if sid:api.a.FreeSid(sid)
+
+
 class SandboxProcess:
     """Own one Job Object; closing it always terminates every sandbox child."""
     def __init__(self,api,process,job,stdin_write,stdout_read,profile,mode,log_path):
@@ -355,7 +373,7 @@ def spawn_isolated(java,arguments,cwd,*,mode='test',log_path=None,memory_mb=4096
         sid,sid_string=_create_profile(api,name)
         _grant_profile_access(api,sid_string,java,cwd)
         capabilities=[]
-        if mode=='server':
+        if mode in {'server','gateway'}:
             # Both inbound capability classes are needed to cover public/CGNAT
             # Tailscale addresses. Provisioned firewall rules block all outbound
             # connections by these dedicated Java executables. A hard process
@@ -380,14 +398,14 @@ def spawn_isolated(java,arguments,cwd,*,mode='test',log_path=None,memory_mb=4096
         handles=(wintypes.HANDLE*2)(child_stdin,child_stdout)
         api.check(api.k.UpdateProcThreadAttribute(attrs,0,0x20002,handles,ctypes.sizeof(handles),None,None),'Cannot restrict inherited handles')
         job=api.check(api.k.CreateJobObjectW(None,None),'Cannot establish resource containment')
-        limits=_ExtendedLimit();limits.basic.flags=0x2000|0x200|0x8;limits.basic.active=1 if mode=='server' else 32;limits.job_memory=memory_mb*1024*1024
+        limits=_ExtendedLimit();limits.basic.flags=0x2000|0x200|0x8;limits.basic.active=1 if mode in {'server','gateway'} else 32;limits.job_memory=memory_mb*1024*1024
         api.check(api.k.SetInformationJobObject(job,9,ctypes.byref(limits),ctypes.sizeof(limits)),'Cannot set process or memory containment')
         cpu=_CpuLimit(0x1|0x4,cpu_percent*100)
         api.check(api.k.SetInformationJobObject(job,15,ctypes.byref(cpu),ctypes.sizeof(cpu)),'Cannot set CPU containment')
         startup=_StartupInfoEx();startup.base.cb=ctypes.sizeof(startup);startup.base.flags=0x100;startup.base.stdin=child_stdin;startup.base.stdout=startup.base.stderr=child_stdout;startup.attributes=ctypes.cast(attrs,ctypes.c_void_p)
         temporary=cwd/'.sandbox-tmp';temporary.mkdir(exist_ok=True)
         arguments=['-Djava.io.tmpdir='+str(temporary),'-Djna.tmpdir='+str(temporary),*arguments]
-        if mode=='server':
+        if mode in {'server','gateway'}:
             # The official authentication firewall allowlist is IPv4 only.
             arguments=['-Djava.net.preferIPv4Stack=true',*arguments]
         environment={'SystemRoot':os.environ['SystemRoot'],'WINDIR':os.environ['SystemRoot'],

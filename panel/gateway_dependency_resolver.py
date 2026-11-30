@@ -53,6 +53,10 @@ class _IdentityMismatch(_CandidateMismatch):
     pass
 
 
+class _NoModMetadata(_CandidateMismatch):
+    pass
+
+
 def _version(value):
     if not isinstance(value,str) or not _NUMERIC.fullmatch(value):raise DependencyResolutionError('依赖版本格式无法可靠比较，未自动下载')
     values=[int(part) for part in value.split('+',1)[0].split('.')]
@@ -238,7 +242,8 @@ def _installed_ids(path):
                 value=json.loads(raw)
                 ids=[value.get('id')] if isinstance(value,dict) else []
             else:
-                raw=_member(archive,'META-INF/neoforge.mods.toml') or _member(archive,'META-INF/mods.toml')
+                raw=_member(archive,'META-INF/neoforge.mods.toml')
+                if raw is None:raw=_member(archive,'META-INF/mods.toml')
                 if raw is not None:
                     value=tomllib.loads(raw);mods=value.get('mods')
                     ids=[item.get('modId') for item in mods if isinstance(item,dict)] if isinstance(mods,list) else []
@@ -247,12 +252,21 @@ def _installed_ids(path):
                     if raw is None:
                         manifest=_member(archive,'META-INF/MANIFEST.MF') or ''
                         if re.search(r'(?im)^FMLModType:\s*LIBRARY\s*$',manifest):return []
-                        raise _CandidateMismatch()
+                        raise _NoModMetadata()
                     value=json.loads(raw);mods=value if isinstance(value,list) else value.get('modList') if isinstance(value,dict) else None
                     ids=[item.get('modid') for item in mods if isinstance(item,dict)] if isinstance(mods,list) else []
             if not ids or len(ids)>100 or any(not isinstance(item,str) or not _ID.fullmatch(item) for item in ids):raise _CandidateMismatch()
             return ids
     except (OSError,ValueError,KeyError,TypeError,zipfile.BadZipFile,UnicodeError):raise _CandidateMismatch() from None
+
+
+def _known_backend_library(path):
+    # Import lazily: component planning may itself use dependency resolution.
+    # Filenames and a manifest's tweak-class are not proof of ownership.
+    from gateway_components import _PINNED
+    with path.open('rb') as stream:checksum=hashlib.file_digest(stream,'sha256').hexdigest()
+    item=_PINNED.get(checksum)
+    return isinstance(item,dict) and item.get('sha256')==checksum and item.get('role') in {'backend_bridge','backend_support'}
 
 
 def ensure_dependency_absent(manifest,mod_id):
@@ -276,6 +290,9 @@ def ensure_dependency_absent(manifest,mod_id):
                 count+=1
                 if count>4096:raise DependencyResolutionError('已安装模组数量超过核对上限，未下载')
                 try:ids=_installed_ids(path)
+                except _NoModMetadata:
+                    if _known_backend_library(path):continue
+                    raise DependencyResolutionError('部分已安装模组缺少可靠标识，无法排除版本冲突，未下载') from None
                 except _CandidateMismatch:raise DependencyResolutionError('部分已安装模组缺少可靠标识，无法排除版本冲突，未下载') from None
                 if mod_id in ids:raise DependencyResolutionError('依赖 '+mod_id+' 已安装，可能是版本不兼容；不会自动覆盖或添加同标识的第二个文件')
         return True

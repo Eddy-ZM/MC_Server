@@ -1,7 +1,8 @@
 # World gateway selector component
 
-The Java 21 Velocity plugin provides a clickable chat menu and `/worlds`, using
-only the proxy's verified online-mode player UUID. It requires an authenticated,
+The Java 21 Velocity plugin provides client-side world selection before the
+first game world is loaded, plus `/worlds` for subsequent transfers, using only
+the proxy's verified online-mode player UUID. It requires an authenticated,
 certificate-pinned HTTPS controller on `127.0.0.1`; every target connection is
 authorized before it is permitted. Missing configuration fails closed.
 
@@ -15,6 +16,56 @@ The exact plugin data path is `proxy/plugins/world-selector/config.json`.
 The `world-selector` ID in `velocity-plugin.json` determines that data folder.
 The controller key is distinct from the backend forwarding secret. No key,
 filesystem location or private controller response is sent to game clients.
+
+## Selection before entering a world
+
+Version 1.1 requires the matching loader/game-version client component in the
+CurseForge download. The connection shows the saved-world chooser after premium
+identity and catalog authorization, then starts only the selected backend and
+routes directly to it after its current whitelist permission is rechecked. No
+flat lobby, default-world selection or world reset is used. Missing components,
+bad responses, cancellation and timeouts disconnect rather than load a fallback.
+The private `prejoin_enabled` flag is optional and defaults to true; an explicit
+false is retained only for the old operator-selected compatibility mode.
+
+For Minecraft 1.13+, the hash-pinned proxy's native LOGIN query packets are
+handled by an owned-ID adapter while the premium `LoginEvent` is awaiting the
+selection. The public `LoginPhaseConnection` queue belongs to the earlier
+pre-authentication phase and is deliberately not reused after premium login.
+For 1.7.10/1.12.2, an isolated `mcws:select` PLAY-payload adapter runs after
+premium login but before any JoinGame/backend packet. Other query IDs, Forge
+handshake channels and packet buffers continue to the original proxy handler.
+The adapter uses the actual player connection/channel and never accepts a
+client-provided UUID, network target or filesystem path.
+
+The raw UTF-8 JSON protocol uses `v:1`, `type`, and a per-connection 32-hex nonce.
+All catalog pages (16 entries/page, at most 16 pages) are sent immediately. On
+confirmation the client replies with the same `select` world ID to every held
+catalog query. A new `wait` query is sent every 3 seconds; the client ACKs its
+previous held wait only when the next arrives. On `ready`, it ACKs the final
+wait then the ready query. The proxy does not complete LOGIN until every owned
+query is answered. Each payload is limited to 16 KiB. Selection is limited to
+120 seconds and backend warmup to 180 seconds; connection teardown cancels all
+selection state. Pending premium players are included as `pending-selection`
+in signed heartbeats so they remain visible to safe-shutdown checks.
+
+## Localhost game access
+
+When the proxy binds a specific Tailscale address, the selector also listens
+on `127.0.0.1` and `::1` at the same game port. Both local listeners forward
+opaque TCP bytes to the proxy's existing bound address, so localhost clients
+still pass through online authentication and the same world authorization.
+No LAN wildcard listener or separate offline backend is exposed. If the proxy
+already binds a loopback or wildcard address, the additional relay is skipped
+to avoid a forwarding loop. An occupied/unavailable local address produces a
+warning without stopping the existing proxy endpoint.
+
+The relay belongs to the proxy process. Proxy shutdown closes its listeners
+and live connections, independently of website availability. It limits active
+connections to 64, uses fixed 32 KiB buffers, and preserves TCP half-close.
+The build runs temporary IPv4/IPv6 echo-socket checks for byte preservation,
+capacity, bind conflicts, shutdown cleanup and immediate port reuse; these do
+not start Minecraft, bind a production port or access user worlds.
 
 ## Pinned configuration contracts
 

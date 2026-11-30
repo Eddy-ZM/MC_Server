@@ -1,0 +1,2 @@
+pluginManagement { repositories { maven { url = 'https://maven.minecraftforge.net/' }; gradlePluginPortal() } }
+rootProject.name = 'mc-world-selector-client-forge-1.20.1'

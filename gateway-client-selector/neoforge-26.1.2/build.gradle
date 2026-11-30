@@ -1,0 +1,17 @@
+plugins { id 'java-library'; id 'net.neoforged.moddev' version '2.0.148' }
+version='1.1.0'
+group='dev.mcws'
+base { archivesName='mcws-client-selector-neoforge-26.1.2' }
+java.toolchain.languageVersion=JavaLanguageVersion.of(25)
+neoForge { version='26.1.2.116'; mods { mcws_client_selector { sourceSet sourceSets.main } } }
+tasks.withType(JavaCompile).configureEach { options.encoding='UTF-8' }
+tasks.withType(Jar).configureEach { preserveFileTimestamps=false; reproducibleFileOrder=true }
+
+tasks.register('protocolTest', JavaExec) { dependsOn testClasses; classpath=sourceSets.test.runtimeClasspath; mainClass='dev.mcws.client.SelectorSessionTest' }
+
+repositories { mavenCentral() }
+dependencies { testImplementation 'com.google.code.gson:gson:2.11.0' }
+tasks.named('test') { enabled=false }
+tasks.named('check') { dependsOn tasks.named('protocolTest') }
+
+tasks.named('wrapper') { distributionSha256Sum='72f44c9f8ebcb1af43838f45ee5c4aa9c5444898b3468ab3f4af7b6076c5bc3f' }

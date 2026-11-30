@@ -6,6 +6,7 @@
     "127.0.0.1",
     "100.100.100.100"
   ],
+  "gateway_default_enabled": true,
   "users_required": true,
   "device_binding_required": true,
   "servers": [

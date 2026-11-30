@@ -184,7 +184,11 @@ def plan_components(entry, client_manifest=None, cache=None):
     plan={'schema':1,'status':'blocked','adapter_id':None,'forwarding':None,'facts':None,
           'requirements':[],'disabled_mods':[],'reasons':[],'runtime_client_tested':False,'proxy_java_major':21}
     try:
-        if entry.get('managed') is True:raise ComponentError('AppContainer隔离服的多实例权限尚未适配，保留原服模式')
+        if entry.get('managed') is True:
+            from gateway_isolation import validate_source
+            try:validate_source(entry)
+            except (ValueError,OSError) as error:
+                raise ComponentError('导入服入口的 AppContainer 隔离运行及本地网络组件尚未就绪，请联系管理员') from error
         if client_manifest is None:client_manifest=read_client_manifest(entry['id'])
         facts=inspect_runtime(entry,client_manifest);plan['facts']=facts
         mc,loader=facts['minecraft'],facts['loader']

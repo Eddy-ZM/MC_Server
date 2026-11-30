@@ -20,6 +20,11 @@ gateway-selector.json
 gateway-selector/build/
 gateway-selector/cache/
 gateway-selector/smoke-runs/
+gateway-client-selector/**/build/
+gateway-client-selector/**/cache/
+gateway-client-selector/**/.gradle/
+client-selectors/
+*.jar
 .panel-world*
 panel-world-*/
 inventory-report.json

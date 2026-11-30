@@ -28,10 +28,12 @@ $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 & icacls.exe $PanelRoot /inheritance:r /grant:r "*${owner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if($LASTEXITCODE -ne 0){throw 'Cannot secure panel directory'}
 Get-ChildItem -LiteralPath $source -File | Copy-Item -Destination $PanelRoot
+$clientSource=Join-Path $source 'client-selectors'
+if(Test-Path -LiteralPath (Join-Path $clientSource 'catalog.json') -PathType Leaf){Copy-Item -LiteralPath $clientSource -Destination (Join-Path $PanelRoot 'client-selectors') -Recurse}
 # Public sources use an example address; install only the supplied Tailscale IP.
 $panelFile=Join-Path $PanelRoot 'panel.py'
 [IO.File]::WriteAllText($panelFile,[IO.File]::ReadAllText($panelFile).Replace('100.100.100.100',$TailscaleAddress))
-foreach($name in @('setup-import-worker.ps1','enable-import-auth-admin.ps1','import-auth-firewall.ps1','import-network-broker.ps1','configure-curseforge-key.ps1')){
+foreach($name in @('setup-import-worker.ps1','enable-import-auth-admin.ps1','import-auth-firewall.ps1','import-network-broker.ps1','configure-curseforge-key.ps1','install-gateway-network-support.ps1','gateway-network-policy.ps1')){
     $scriptSource=Join-Path $PSScriptRoot $name
     [IO.File]::WriteAllText((Join-Path $PanelRoot $name),[IO.File]::ReadAllText($scriptSource).Replace('100.100.100.100',$TailscaleAddress))
 }
@@ -46,7 +48,7 @@ try {
     $hashHex=[Convert]::ToHexString($hash).ToLowerInvariant()
     $accounts=[ordered]@{version=1;users=@([ordered]@{id=[Guid]::NewGuid().ToString('N');username='Admin';minecraft_name=$AdminMinecraftName;role='admin';algorithm='pbkdf2-sha256';iterations=600000;salt=$saltHex;password_hash=$hashHex})}
     $accounts | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'users.json') -Encoding UTF8
-    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);users_required=$true;device_binding_required=$true;servers=@()}
+    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);users_required=$true;device_binding_required=$true;gateway_default_enabled=$true;servers=@()}
     $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'config.json') -Encoding UTF8
 } finally {[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer);$password=$null}
 $rsa=[Security.Cryptography.RSA]::Create(3072)

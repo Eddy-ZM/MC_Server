@@ -1,0 +1,16 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="All Rights Reserved"
+[[mods]]
+modId="mcws_client_selector"
+version="1.1.0"
+displayName="MC World Selector Client"
+displayTest="IGNORE_SERVER_VERSION"
+description="Pre-world authenticated gateway world selection."
+[[mixins]]
+config="mcws_client_selector.mixins.json"
+[[dependencies.mcws_client_selector]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+side="CLIENT"

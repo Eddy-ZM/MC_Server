@@ -392,7 +392,9 @@ def _make_instance(base,cwd,final_cwd,instance_id,port,launch,source_properties,
         if world_source is not None and world_source.exists():_copy_tree(world_source,cwd/'world',progress=progress,step='正在复制'+label+'世界数据')
         else:(cwd/'world').mkdir()
     integrity={}
+    from gateway_runtime_integrity import is_runtime_log
     for name,checksum in copied['files'].items():
+        if is_runtime_log(name) and name not in auth_paths:continue
         if name.startswith(('libraries/','.fabric/','mods/')) or name.endswith(('.jar','.secret')) or name in auth_paths:
             integrity[name]=checksum
     for arg in launch['args']:
@@ -409,7 +411,10 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None,*
     reporter=ProgressReporter(progress)
     reporter.emit('scanning','正在扫描并核对源文件，计算实际复制总量',force=True)
     if entry.get('managed') is True:
-        raise InstanceError('导入服需要已验证的入口沙箱配置，不能降级为普通 Java 启动')
+        from gateway_isolation import validate_source
+        try:validate_source(entry)
+        except (ValueError,OSError) as error:
+            raise InstanceError('导入服需要已验证的入口沙箱配置，不能降级为普通 Java 启动') from error
     key=entry.get('id')
     if not isinstance(key,str) or not GROUP_ID.fullmatch(key):raise InstanceError('入口服务端编号无效')
     source=_plain(entry['cwd'],exists=True,directory=True);target=_plain(group_root)
@@ -467,7 +472,8 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None,*
         manifest={'schema':1,'kind':'gateway-group','private':True,'status':'prepared','group_id':key,
                   'group_root':str(target),'source_cwd':str(source),'input_fingerprint':fingerprint,
                   'forwarding':components['forwarding'],'adapter_id':components['adapter_id'],
-                  'instances':{},'disabled_mods':sorted(disabled),'catalog_entry':dict(entry,cwd=str(target),script=str(target/'run.bat'),managed=False)}
+                  'instances':{},'disabled_mods':sorted(disabled),'catalog_entry':dict(entry,cwd=str(target),script=str(target/'run.bat'),managed=False),
+                  'source_managed':entry.get('managed') is True}
         manifest['source_signature']=source_signature
         source_properties=_bytes(source/'server.properties')
         base=staging/'base-runtime';_copy_tree(source,base,skip=skip,progress=copying,step='正在复制基础运行文件')
@@ -577,6 +583,9 @@ def instance_log_path(manifest,instance_id):
     validate_prepared_group(manifest,verify_files=False)
     instance=manifest['instances'].get(instance_id)
     if instance is None:raise InstanceError('指定入口实例不存在')
+    if manifest.get('source_managed'):
+        from gateway_isolation import log_path
+        return log_path(manifest,instance_id)
     return _plain(Path(instance['cwd'])/'logs'/'gateway-console.log')
 
 
@@ -735,6 +744,9 @@ def launch_instance(manifest,instance_id,*,popen=None):
     validate_prepared_group(manifest)
     instance=manifest['instances'].get(instance_id)
     if instance is None:raise InstanceError('指定入口实例不存在')
+    if manifest.get('source_managed'):
+        from gateway_isolation import launch
+        return launch(manifest,instance_id)
     cwd=Path(instance['cwd']);log=cwd/'logs'/'gateway-console.log'
     log.parent.mkdir(exist_ok=True);_plain(log)
     env=os.environ.copy()

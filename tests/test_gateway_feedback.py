@@ -81,6 +81,12 @@ class GatewayFeedbackTests(unittest.TestCase):
         self.assertEqual(self.group['failure']['kind'],'lobby')
         self.assertNotIn('private',self.group['failure']['message'])
 
+    def test_known_safe_start_failure_explains_the_specific_cause(self):
+        with mock.patch.object(self.gateway,'_sync',side_effect=GatewayError('内存不足，暂未启动新的存档实例')):
+            with self.assertRaises(GatewayError):self.gateway.launch('first')
+        self.assertIn('内存不足',self.group['failure']['message'])
+        self.assertIn('请联系管理员',self.group['failure']['message'])
+
     def test_runtime_proxy_exit_warns_once_but_intended_shutdown_does_not(self):
         self.starting();self.group.update(launch_requested=False,status='running')
         self.group['processes']['proxy']=dict(self.case.process_record(),kind='proxy')

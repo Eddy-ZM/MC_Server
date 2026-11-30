@@ -518,21 +518,25 @@ function renderServers(servers) {
       const card = document.createElement('article'), title = document.createElement('h2'), status = document.createElement('p'), port = document.createElement('p');
       const actions = document.createElement('div'), start = document.createElement('button'), logs = document.createElement('button'), download = document.createElement('a');
       const stop = document.createElement('button'), remove = document.createElement('button'), worlds = document.createElement('button'), gateway = document.createElement('button'), shutdownInfo = document.createElement('p');
+      const selector = document.createElement('a'), selectorHint = document.createElement('p');
       status.className = 'state'; port.className = 'port'; actions.className = 'card-actions'; logs.className = 'secondary';
       logs.textContent = '查看日志'; start.type = logs.type = 'button';
       download.className = 'client-download';
+      selector.className = 'client-download selector-download'; selector.hidden = true;
+      selectorHint.className = 'hint selector-help'; selectorHint.hidden = true;
+      selectorHint.textContent = '已有客户端：将选档组件 JAR 放入 CurseForge 实例的 mods 文件夹，然后重启客户端。';
       stop.type = 'button'; stop.className = 'shutdown-button'; shutdownInfo.className = 'shutdown-info';
       remove.type = 'button'; remove.className = 'server-delete-button'; remove.textContent = '删除服务器'; remove.hidden = true;
       worlds.type = 'button'; worlds.className = 'secondary world-open'; worlds.textContent = '世界存档';
       gateway.type = 'button'; gateway.className = 'secondary gateway-open'; gateway.textContent = '存档入口';
-      entry = {card, title, status, port, start, logs, download, stop, remove, worlds, gateway, shutdownInfo, server}; cards.set(server.id, entry);
+      entry = {card, title, status, port, start, logs, download, selector, selectorHint, stop, remove, worlds, gateway, shutdownInfo, server}; cards.set(server.id, entry);
       start.onclick = () => startServer(server.id);
       logs.onclick = () => selectLogs(server.id);
       stop.onclick = () => shutdownServer(server.id);
       remove.onclick = () => deleteServer(server.id);
       worlds.onclick = () => { if (authenticated && !launchBusy && !shutdownBusy && !serverDeleteBusy && !worldBusy() && !gatewayBusy() && window.WorldPanel) window.WorldPanel.open(server.id); };
       gateway.onclick = () => { if (authenticated && !launchBusy && !shutdownBusy && !serverDeleteBusy && !worldBusy() && !gatewayBusy() && window.GatewayPanel) window.GatewayPanel.open(server.id); };
-      actions.append(start, logs, stop, download, remove, worlds, gateway); card.append(title, status, port, shutdownInfo, actions); $('cards').append(card);
+      actions.append(start, logs, stop, download, selector, remove, worlds, gateway); card.append(title, status, port, shutdownInfo, actions, selectorHint); $('cards').append(card);
     }
     entry.server = server;
     observeGatewayFailure(server);
@@ -549,6 +553,7 @@ function renderServers(servers) {
     entry.status.className = 'state ' + server.state; entry.port.textContent = '游戏端口 ' + server.port + ' · RCON ' + (server.rcon_port || server.port + 20);
     entry.start.textContent = server.can_start ? '启动服务器' : server.label;
     renderDownload(entry.download, server.client, server.id, false);
+    renderClientSelector(entry);
   }
   for (const [id, entry] of cards) {
     if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); observedGatewayFailures.delete(id); pendingGatewayLaunches.delete(id); }
@@ -556,6 +561,22 @@ function renderServers(servers) {
   if (window.WorldPanel) window.WorldPanel.setServers(servers);
   if (window.GatewayPanel) window.GatewayPanel.setServers(servers);
   updateButtons();
+}
+
+function renderClientSelector(entry) {
+  const server = entry.server, metadata = server.client_selector, url = '/api/client-components/' + server.id;
+  const available = Boolean(authenticated && server.gateway_enabled === true && /^[a-z0-9-]{1,40}$/.test(server.id || '') &&
+    metadata && metadata.available === true && metadata.download_url === url &&
+    typeof metadata.filename === 'string' && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,160}[.]jar$/.test(metadata.filename) &&
+    Number.isFinite(metadata.size) && metadata.size > 0 && metadata.size <= 8 * 1024 * 1024);
+  entry.selector.hidden = entry.selectorHint.hidden = !available;
+  if (available) {
+    entry.selector.href = url; entry.selector.download = metadata.filename;
+    entry.selector.textContent = '下载选档组件';
+    entry.selector.title = '客户端组件 ' + String(metadata.version || '').slice(0,40) + ' · ' + sizeLabel(metadata.size);
+  } else {
+    entry.selector.removeAttribute('href'); entry.selector.removeAttribute('download'); entry.selector.title = ''; entry.selector.textContent = '';
+  }
 }
 
 function renderDownload(element, metadata, id) {
