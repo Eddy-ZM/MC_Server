@@ -401,6 +401,62 @@ function environment(){
     assert.equal(env.$('import-form').hidden,true);assert.equal(env.$('import-dialog').getAttribute('data-task'),'true');
     assert.equal(env.calls.filter(call=>call.url.endsWith('/start')).length,2);
   });
+  await test('current task diagnosis renders literal safe bounded text and repair results without HTML or private paths',async()=>{
+    const env=environment();await env.track({status:'failed',repair_attempts:1,
+      analysis:{compatibility_fixes:['a','b']},
+      diagnosis:{code:'client_only_class',title:'<img src=x onerror=alert(1)>',summary:'发现客户端专用类\u0000',mod:'<script>literal</script>',
+        details:'Failed at C:\\Users\\private\\server.jar\nThen failed at /home/private/server.jar',
+        suggestions:['<svg onload=alert(1)>','查看 /tmp/private/loader.log',{},123,'']}});
+    assert.equal(env.$('import-diagnosis').hidden,false);
+    assert.equal(env.$('import-diagnosis-title').textContent,'<img src=x onerror=alert(1)>');
+    assert.equal(env.$('import-diagnosis-summary').textContent,'发现客户端专用类');
+    assert.equal(env.$('import-diagnosis-mod').textContent,'相关模组：<script>literal</script>');
+    assert.ok(!/Users|home\/private/.test(env.$('import-diagnosis-details').textContent));
+    assert.ok(env.$('import-diagnosis-details').textContent.includes('[本机路径已隐藏]'));
+    assert.equal(env.$('import-diagnosis-suggestions').children.length,2);
+    assert.equal(env.$('import-diagnosis-suggestions').children[0].textContent,'<svg onload=alert(1)>');
+    assert.equal(env.$('import-diagnosis-suggestions').children[1].textContent,'查看 [本机路径已隐藏]');
+    assert.equal(env.$('import-diagnosis-repairs').textContent,'已执行自动修复复测 1 次');
+    assert.ok(env.$('import-detail-analysis').textContent.includes('已应用兼容修复 2 项'));
+  });
+  await test('diagnosis rejects malformed shapes and limits every visible field and suggestion count',async()=>{
+    const env=environment();await env.track();
+    for(const diagnosis of [null,[],true,'failure',{title:{},summary:3,mod:[],details:false,suggestions:[{},null,42]}]){
+      env.job={...env.job,diagnosis,repair_attempts:999999};await env.refresh();
+      assert.equal(env.$('import-diagnosis').hidden,true);
+      assert.equal(env.$('import-diagnosis-suggestions').children.length,0);
+      assert.equal(env.$('import-diagnosis-repairs').hidden,true);
+    }
+    env.job={...env.job,diagnosis:{title:'x'.repeat(9999),summary:'y'.repeat(9999),mod:'m'.repeat(9999),details:'z'.repeat(99999),suggestions:Array(50).fill('s'.repeat(9999))},repair_attempts:NaN};await env.refresh();
+    assert.equal(env.$('import-diagnosis-title').textContent.length,120);
+    assert.equal(env.$('import-diagnosis-summary').textContent.length,800);
+    assert.equal(env.$('import-diagnosis-mod').textContent.length,125);
+    assert.equal(env.$('import-diagnosis-details').textContent.length,2400);
+    assert.equal(env.$('import-diagnosis-suggestions').children.length,8);
+    assert.ok(env.$('import-diagnosis-suggestions').children.every(item=>item.textContent.length===400));
+    assert.equal(env.$('import-diagnosis-repairs').hidden,true);
+  });
+  await test('diagnosis clears when the current result no longer includes it or the modal is closed reopened or relogged',async()=>{
+    const env=environment();await env.track({diagnosis:{title:'CURRENT_DIAGNOSIS',details:'CURRENT_DETAILS',suggestions:['CURRENT_HELP']}});
+    const empty=()=>{
+      assert.equal(env.$('import-diagnosis').hidden,true);
+      for(const id of ['import-diagnosis-title','import-diagnosis-summary','import-diagnosis-mod','import-diagnosis-details','import-diagnosis-repairs'])assert.equal(env.$(id).textContent,'');
+      assert.equal(env.$('import-diagnosis-suggestions').children.length,0);
+    };
+    env.job={...env.job,diagnosis:undefined};await env.refresh();empty();
+    env.job={...env.job,diagnosis:{title:'NEW_REPORT'}};await env.refresh();assert.equal(env.$('import-diagnosis').hidden,false);
+    env.close();empty();env.open();empty();
+    env.job={...env.job,diagnosis:undefined};env.choose(file('Fresh.zip',128));await env.submit();await settle();empty();
+    env.job={...env.job,diagnosis:{title:'ANOTHER_REPORT'}};await env.refresh();
+    env.panel.setAuthenticated(false);empty();await env.login();empty();
+  });
+  await test('a late diagnosis from an earlier task cannot appear after a new task is submitted',async()=>{
+    const env=environment();await env.track();const pending=deferred();env.routes.set(`/api/imports/${ID}`,()=>pending.promise);
+    const previous=env.refresh();await settle();env.close();env.open();env.routes.delete(`/api/imports/${ID}`);
+    env.job={...env.job,diagnosis:undefined};env.choose(file('Fresh.zip',128));await env.submit();await settle();
+    pending.resolve(response({job:{...env.job,diagnosis:{title:'OLD_PRIVATE_DIAGNOSIS'}}}));await previous;
+    assert.equal(env.$('import-diagnosis').hidden,true);assert.equal(env.$('import-diagnosis-title').textContent,'');
+  });
   assert.ok(html.includes('accept=".zip,.mrpack,.7z,.rar,.tar,.tar.gz,.tgz"')&&html.includes('Minecraft EULA')&&html.includes('隔离开服测试'));
   for(const launcher of ['CurseForge','Modrinth','Prism','MultiMC','HMCL','PCL'])assert.ok(html.includes(launcher));
   assert.ok(html.includes('暂不支持加密或分卷')&&html.includes('无法转换时会显示原因'));

@@ -64,6 +64,45 @@
     downloadLink($('import-client-download'), null, '');
     $('import-download-info').textContent = '';
   }
+  function clearDiagnosis() {
+    $('import-diagnosis').hidden = true;
+    for (const id of ['import-diagnosis-title','import-diagnosis-summary','import-diagnosis-mod','import-diagnosis-details','import-diagnosis-repairs']) {
+      $(id).textContent = ''; $(id).hidden = true;
+    }
+    $('import-diagnosis-suggestions').replaceChildren(); $('import-diagnosis-suggestions').hidden = true;
+  }
+  function renderDiagnosis(job) {
+    clearDiagnosis();
+    const diagnosis = job.diagnosis;
+    if (!diagnosis || typeof diagnosis !== 'object' || Array.isArray(diagnosis)) return;
+    const text = (value, limit) => typeof value === 'string' ?
+      publicText(value.slice(0,limit*4)).replace(/[\x00-\x08\x0b-\x1f\x7f]/g,'').trim().slice(0,limit) : '';
+    const values = [
+      ['import-diagnosis-title', text(diagnosis.title,120)],
+      ['import-diagnosis-summary', text(diagnosis.summary,800)],
+      ['import-diagnosis-mod', text(diagnosis.mod,120)],
+      ['import-diagnosis-details', text(diagnosis.details,2400)]
+    ];
+    let visible = false;
+    for (const [id, value] of values) {
+      $(id).textContent = id === 'import-diagnosis-mod' && value ? '相关模组：' + value : value;
+      $(id).hidden = !value; visible = visible || Boolean(value);
+    }
+    const suggestions = Array.isArray(diagnosis.suggestions) ? diagnosis.suggestions.slice(0,8) : [];
+    for (const suggestion of suggestions) {
+      const value = text(suggestion,400);
+      if (!value) continue;
+      const item = document.createElement('li'); item.textContent = value;
+      $('import-diagnosis-suggestions').append(item); visible = true;
+    }
+    $('import-diagnosis-suggestions').hidden = !$('import-diagnosis-suggestions').children.length;
+    const attempts = job.repair_attempts;
+    if (Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 5) {
+      $('import-diagnosis-repairs').textContent = '已执行自动修复复测 ' + attempts + ' 次';
+      $('import-diagnosis-repairs').hidden = false;
+    }
+    $('import-diagnosis').hidden = !visible;
+  }
   function stale(version) { return version !== generation || !authenticated; }
   function resetUploadControls() {
     $('import-submit').disabled = uploading;
@@ -137,7 +176,11 @@
     if (analysis.loader_kind) parts.push(publicText(analysis.loader_kind) + (analysis.loader_version ? ' ' + publicText(analysis.loader_version) : ''));
     const removed = analysis.removed_client_mods;
     if (removed !== undefined) parts.push('已排除客户端专用模组 ' + (Array.isArray(removed) ? removed.length : Number(removed) || 0) + ' 个');
+    if (Array.isArray(analysis.compatibility_fixes) && analysis.compatibility_fixes.length) {
+      parts.push('已应用兼容修复 ' + analysis.compatibility_fixes.length + ' 项');
+    }
     $('import-detail-analysis').textContent = parts.join(' · ');
+    renderDiagnosis(job);
     const result = job.result;
     $('import-detail-result').textContent = job.status === 'ready' && result ?
       publicText(result.name || job.name) + ' · 游戏端口 ' + result.port + ' · RCON ' + result.rcon_port : '';
@@ -184,7 +227,7 @@
     for (const id of ['import-log','import-detail-title','import-detail-stage','import-detail-analysis','import-detail-result']) $(id).textContent = '';
     $('import-upload').hidden = true; $('import-progress').value = 0; $('import-upload-label').textContent = '';
     $('import-detail').hidden = true; $('import-refresh').hidden = true; $('import-refresh').disabled = false;
-    clearDownloads(); say('');
+    clearDownloads(); clearDiagnosis(); say('');
     $('import-dialog').removeAttribute('data-task'); $('import-dialog').scrollTop = 0;
     $('import-form').hidden = false;
   }

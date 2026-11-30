@@ -18,6 +18,7 @@ from archive_extract import safe_unpack
 from pack_exports import build_client_export
 from downloads import DownloadCatalog
 from pack_prepare import prepare_pack
+from import_diagnostics import diagnose_failure, public_diagnosis
 from name_policy import valid_project_name, PROJECT_NAME_ERROR
 from access_policy import ACCESS_PROPERTIES, apply_creator_access, validate_creator
 from log_encoding import decode_log_bytes
@@ -160,6 +161,13 @@ class ImportService:
         result = {key: job[key] for key in fields if key in job}
         if 'analysis' in job:
             result['analysis'] = {key: job['analysis'].get(key) for key in ('name', 'minecraft', 'loader_kind', 'loader_version', 'source_format', 'removed_client_mods')}
+            fixes=job['analysis'].get('compatibility_fixes')
+            if isinstance(fixes,list):result['analysis']['compatibility_fixes']=[self._redact(value)[:1000] for value in fixes[:100] if isinstance(value,str)]
+        report=public_diagnosis(job.get('diagnosis'))
+        if report:
+            result['diagnosis']={key:([self._redact(value) for value in values] if isinstance(values,list) else self._redact(values) if isinstance(values,str) else values) for key,values in report.items()}
+        attempts=job.get('repair_attempts')
+        if type(attempts) is int:result['repair_attempts']=min(1,max(0,attempts))
         try:
             with (self._dir(job['id'])/'progress.log').open('rb') as source:
                 offset=max(0, source.seek(0, 2)-40000)
@@ -318,19 +326,30 @@ class ImportService:
         try:
             self._process(key)
         except PackError as error:
+            self._failure_diagnosis(key, {'startup_failure':str(error),'stage':self.jobs[key].get('stage')})
             self._note(key, str(error), status='failed', stage='failed')
         except isolated_worker.SandboxUnavailable:
+            self._failure_diagnosis(key, {'status':'sandbox_unavailable'})
             self._note(key, '隔离运行环境尚未就绪，已停止处理；请联系主机管理员检查导入工作程序', status='failed', stage='failed')
         except BaseException as error:
             # Full private traceback is useful to the owner; never send it to players.
             import traceback
             (self._dir(key)/'failure-private.log').write_text(traceback.format_exc(), 'utf-8')
+            self._failure_diagnosis(key, {'startup_failure':'处理失败（'+type(error).__name__+'）','stage':self.jobs[key].get('stage')})
             self._note(key, '处理失败，已保留检查日志，请联系主机管理员（'+type(error).__name__+'）', status='failed', stage='failed')
         finally:
             with self.lock:
                 self.jobs[key]['processing'] = False
                 self._save(self.jobs[key])
             _PIPELINE.release()
+
+    def _failure_diagnosis(self, key, outcome):
+        # Keep an already specific boot report when the pipeline catches the
+        # resulting PackError. Preparation/publishing failures get reports too.
+        job=self.jobs[key]
+        if not isinstance(job.get('diagnosis'),dict):
+            job['diagnosis']=diagnose_failure(outcome,job.get('analysis'))
+            self._save(job)
 
     def _process(self, key):
         job, directory = self.jobs[key], self._dir(key)
@@ -347,6 +366,8 @@ class ImportService:
         plan = prepare_pack(analysis, directory/'extracted', directory/'sandbox', self.root/'cache', lambda message: self._note(key, message))
         analysis['removed_client_mods'] = plan.get('removed_client_mods', [])
         analysis['compatibility_fixes'] = plan.get('compatibility_fixes', [])
+        job['repair_attempts']=0
+        self._save(job)
         config = isolated_worker._read_config()
         java = config.get('runtimes', {}).get('java'+str(plan['java_major']))
         if not java:
@@ -358,9 +379,12 @@ class ImportService:
         (sandbox/'server.properties').write_text(properties(analysis['name'], test_port, testing=True), 'ascii')
         args = ['-Xms256M', '-Xmx3G', '-Djava.awt.headless=true', '-Dfile.encoding=UTF-8', *plan['arguments'], 'nogui']
         self._note(key, '开始隔离开服测试，首次生成世界可能需要数分钟', status='testing', stage='testing')
+        job['repair_attempts']=1 if analysis['compatibility_fixes'] else 0
+        self._save(job)
         outcome = isolated_worker.run_isolated(java, args, sandbox, timeout=600, log_path=directory/'boot.log', stop_when_ready=True, expected_port=test_port)
         self._note(key, outcome.get('log_tail', ''))
         if not outcome.get('passed'):
+            self._failure_diagnosis(key,outcome)
             reason = outcome.get('startup_failure') or ('测试超时' if outcome.get('timed_out') else '启动未达到就绪状态或未能正常保存退出')
             raise PackError(reason+'；请查看测试日志中的缺失依赖、客户端模组或版本不兼容信息')
         if shutil.disk_usage(self.root).free < MIN_FREE:

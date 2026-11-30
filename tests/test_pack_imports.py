@@ -287,6 +287,53 @@ class ImportTests(unittest.TestCase):
         profile.assert_not_called()
         self.assertEqual(self.manager.added, [])
 
+    def test_current_failure_diagnosis_is_persisted_and_public_without_retry_or_publish(self):
+        key=self.queued()
+        reason='服务端启动异常：Caught exception from Example (example)；java.lang.NoClassDefFoundError: net/minecraft/client/multiplayer/WorldClient'
+        _,run,profile=self.worker(key,outcome={'passed':False,'startup_failure':reason,'log_tail':reason,'timed_out':False})
+        job=self.service.get(key)[1]['job']
+        self.assertEqual(job['status'],'failed');self.assertIn('diagnosis',job)
+        self.assertIn('example',job['diagnosis']['mod'].lower())
+        self.assertFalse(job['diagnosis']['automatic_repair'])
+        self.assertTrue(job['diagnosis']['suggestions']);self.assertEqual(job['repair_attempts'],0)
+        saved=json.loads((self.service._dir(key)/'job.json').read_text('utf-8'))
+        self.assertEqual(saved['diagnosis'],self.service.jobs[key]['diagnosis'])
+        run.assert_called_once();profile.assert_not_called();self.assertEqual(self.manager.added,[])
+
+    def test_preparation_failure_also_has_bounded_actionable_diagnosis(self):
+        key=self.queued()
+        _,run,_=self.worker(key,prepare_error=PackError('CurseForge API 未配置，仍有缺失文件 password=fixture-key-value D:\\Private\\archive.zip'))
+        job=self.service.get(key)[1]['job'];text=json.dumps(job['diagnosis'],ensure_ascii=False)
+        self.assertEqual(job['status'],'failed');self.assertTrue(job['diagnosis']['suggestions'])
+        self.assertNotIn('fixture-key-value',text);self.assertNotIn('D:\\Private',text)
+        run.assert_not_called();self.assertEqual(self.manager.added,[])
+
+    def test_known_repairs_run_one_verification_pass_and_never_retry_after_a_failed_boot(self):
+        key=self.queued()
+        def prepare(*args):
+            plan=self.fake_prepare(*args);plan['compatibility_fixes']=['已应用经过验证的模组修复'];return plan
+        prepared,run,profile=self.worker(key,prepare_error=prepare,outcome={'passed':False,'startup_failure':'服务端启动异常：another unknown failure','log_tail':'','timed_out':False})
+        job=self.service.get(key)[1]['job']
+        self.assertEqual(job['repair_attempts'],1)
+        self.assertEqual(job['analysis']['compatibility_fixes'],['已应用经过验证的模组修复'])
+        prepared.assert_called_once();run.assert_called_once();profile.assert_not_called()
+        self.assertEqual(self.manager.added,[])
+
+    def test_public_diagnosis_whitelists_fields_and_reapplies_privacy_filter_after_reload(self):
+        key=self.create();old=self.root/'old';old.mkdir();(old/'server.properties').write_text('rcon.password=private-fleet-password\n')
+        self.manager.servers['old']={'cwd':str(old),'port':25565}
+        self.service.jobs[key]['diagnosis']={'code':'unknown','title':'Failure','summary':'private-fleet-password',
+            'mod':'Example','details':'token=private-token-value /home/owner/private.jar','suggestions':['核实依赖'],'automatic_repair':False,
+            'private_path':'D:\\Private\\config.json','credentials':{'password':'sensitive'}}
+        self.service.jobs[key]['repair_attempts']=999
+        self.service.jobs[key]['analysis']={'compatibility_fixes':['private-fleet-password D:\\Private\\cache.jar', {'secret':'not a string'}]}
+        self.service._save(self.service.jobs[key]);self.service.loaded=False
+        job=self.service.get(key)[1]['job'];text=json.dumps(job,ensure_ascii=False)
+        for value in ('private-fleet-password','private-token-value','/home/owner','D:\\Private','credentials','sensitive'):
+            self.assertNotIn(value,text)
+        self.assertLessEqual(job['repair_attempts'],1)
+        self.assertNotIn('private_path',job['diagnosis'])
+
     def test_path_traversal_zip_fails_before_prepare_or_boot(self):
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, 'w') as archive:

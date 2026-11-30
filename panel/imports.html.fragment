@@ -22,6 +22,7 @@
       <p id="import-detail-analysis" class="import-help"></p>
       <p id="import-detail-result" class="import-result"></p>
       <div id="import-detail-downloads" class="import-downloads" hidden><a id="import-client-download" class="client-download" aria-disabled="true">客户端下载暂不可用</a><p id="import-download-info" class="import-help"></p></div>
+      <section id="import-diagnosis" class="import-diagnosis" hidden aria-labelledby="import-diagnosis-heading"><h4 id="import-diagnosis-heading">本次任务诊断</h4><p id="import-diagnosis-title" class="import-diagnosis-title" hidden></p><p id="import-diagnosis-summary" hidden></p><p id="import-diagnosis-mod" class="import-help" hidden></p><pre id="import-diagnosis-details" hidden></pre><ul id="import-diagnosis-suggestions" hidden></ul><p id="import-diagnosis-repairs" class="import-help" hidden></p></section>
       <h4>检查与测试日志</h4><pre id="import-log" tabindex="0" aria-label="只读导入测试日志"></pre>
     </section>
 </dialog>
