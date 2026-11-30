@@ -18,6 +18,8 @@ MAX_FILE_BYTES = 1024*1024
 _USERNAME = re.compile(r'[A-Za-z0-9_]{3,16}')
 _ID = re.compile(r'[a-f0-9]{32}')
 _HEX64 = re.compile(r'[a-f0-9]{64}')
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
 
 
 def _name(value, label='账号名'):
@@ -47,7 +49,9 @@ def _hash(password, salt):
 class UserStore:
     def __init__(self, path):
         self.path = Path(os.path.abspath(os.fspath(path)))
-        self.lock = threading.RLock()
+        canonical = os.path.normcase(str(self.path)).casefold()
+        with _LOCKS_GUARD:
+            self.lock = _LOCKS.setdefault(canonical,threading.RLock())
 
     def _plain(self):
         for item in (self.path, *self.path.parents):
@@ -231,5 +235,39 @@ class UserStore:
             if record['role']=='admin' and role=='user' and sum(item['role']=='admin' for item in records)<=1:
                 raise ValueError('不能降级最后一个管理员账号')
             record['role'] = role
+            self._write(records)
+            return _public(record)
+
+    def credential_tag(self, account_id):
+        """Private credential version for revoking sessions after password changes."""
+        if not isinstance(account_id,str) or not _ID.fullmatch(account_id):
+            return None
+        with self.lock:
+            record = next((item for item in self._read() if item['id']==account_id),None)
+            if record is None:
+                return None
+            material = '\0'.join(record[field] for field in ('id','salt','password_hash'))
+            return hashlib.sha256(material.encode('ascii')).hexdigest()
+
+    def change_password(self, account_id, current_password, new_password):
+        """Verify this immutable account's current password before rotating it."""
+        if not isinstance(account_id,str) or not _ID.fullmatch(account_id):
+            raise ValueError('账号不存在')
+        new_password = _password(new_password)
+        try:
+            current_password = _password(current_password)
+        except ValueError as exc:
+            raise ValueError('当前密码不正确') from exc
+        with self.lock:
+            records = self._read()
+            record = next((item for item in records if item['id']==account_id),None)
+            if record is None:
+                raise ValueError('账号不存在')
+            derived = _hash(current_password,bytes.fromhex(record['salt']))
+            if not hmac.compare_digest(derived,record['password_hash']):
+                raise ValueError('当前密码不正确')
+            salt = secrets.token_bytes(32)
+            record['salt'] = salt.hex()
+            record['password_hash'] = _hash(new_password,salt)
             self._write(records)
             return _public(record)

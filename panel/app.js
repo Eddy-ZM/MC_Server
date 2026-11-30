@@ -3,6 +3,7 @@ let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
 let shutdownBusy = false;
 let loginBusy = false, statusTask = null;
 let sessionRestoreVersion = 0;
+let passwordBusy = false, passwordDialogVersion = 0;
 let currentUser = null, selectedUser = null, usersVersion = 0, userActionBusy = false;
 let publicUsers = [];
 let deviceViewsVersion = 0;
@@ -105,6 +106,7 @@ function loggedIn(active, user) {
   authenticated = active;
   $('login').hidden = active; $('servers').hidden = !active; $('logout').hidden = !active;
   $('current-user').hidden = !active;
+  $('change-password').hidden = !active;
   $('current-user').textContent = active && currentUser ? currentUser.username + (currentUser.role === 'admin' ? ' · 管理员' : '') : '';
   const admin = Boolean(active && currentUser && currentUser.role === 'admin');
   $('user-admin').hidden = !admin;
@@ -115,6 +117,7 @@ function loggedIn(active, user) {
   }
   if (admin && (!previousAdmin || previousId !== currentUser.id)) void refreshUsers();
   if (!active) {
+    closePasswordDialog();
     clearDeviceViews();
     usersVersion++; selectedUser = null; $('password').value = ''; $('selected-username').textContent = '';
     $('login-form').hidden = true; $('user-picker').hidden = false;
@@ -132,6 +135,49 @@ function loggedIn(active, user) {
   if (window.ImportPanel) {
     window.ImportPanel.setCsrf(csrf);
     window.ImportPanel.setAuthenticated(active);
+  }
+}
+
+function clearPasswordFields() {
+  passwordDialogVersion++;
+  for (const id of ['current-password', 'new-password', 'confirm-password']) $(id).value = '';
+  $('password-message').textContent = '';
+}
+
+function closePasswordDialog() {
+  clearPasswordFields();
+  if ($('password-dialog').open) $('password-dialog').close();
+}
+
+function openPasswordDialog() {
+  if (!authenticated || !currentUser || passwordBusy) return;
+  clearPasswordFields(); $('password-dialog').showModal();
+  if (typeof $('current-password').focus === 'function') $('current-password').focus();
+}
+
+async function changeOwnPassword(event) {
+  event.preventDefault();
+  if (passwordBusy || !authenticated || !currentUser || !$('password-dialog').open) return;
+  const current = $('current-password').value, next = $('new-password').value, confirm = $('confirm-password').value;
+  if (!current || Array.from(current).length > 128) { $('password-message').textContent = '请填写当前密码，最多 128 个字符。'; return; }
+  if (Array.from(next).length < 8 || Array.from(next).length > 128) { $('password-message').textContent = '新密码需为 8–128 个字符。'; return; }
+  if (next !== confirm) { $('password-message').textContent = '两次输入的新密码不一致。'; return; }
+  const version = authVersion, dialogVersion = passwordDialogVersion, userId = currentUser.id;
+  passwordBusy = true; $('password-submit').disabled = true; $('change-password').disabled = true;
+  $('password-message').textContent = '正在修改密码…';
+  try {
+    await request('/api/account/password', {current_password:current, new_password:next, confirm_password:confirm});
+    if (version !== authVersion || !authenticated || !currentUser || currentUser.id !== userId) return;
+    closePasswordDialog(); loggedIn(false); void refreshUsers(); message('密码已修改，请重新登录');
+  } catch (error) {
+    if (version !== authVersion || !authenticated || !currentUser || currentUser.id !== userId) return;
+    if (error.status === 401) {
+      loggedIn(false); void refreshUsers(); message(error.message);
+    } else if (dialogVersion === passwordDialogVersion && $('password-dialog').open) {
+      $('password-message').textContent = error.message + ' 请核实后重试。';
+    }
+  } finally {
+    passwordBusy = false; $('password-submit').disabled = false; $('change-password').disabled = false;
   }
 }
 
@@ -589,6 +635,11 @@ $('change-user').onclick = () => {
   if (loginBusy) return;
   selectedUser = null; $('password').value = ''; $('login-form').hidden = true; $('user-picker').hidden = false; message('');
 };
+$('change-password').onclick = openPasswordDialog;
+$('password-form').onsubmit = changeOwnPassword;
+$('cancel-password').onclick = closePasswordDialog;
+$('password-dialog').oncancel = clearPasswordFields;
+$('password-dialog').onclose = clearPasswordFields;
 $('refresh-users').onclick = () => refreshUsers();
 $('new-user-form').onsubmit = async event => {
   event.preventDefault();

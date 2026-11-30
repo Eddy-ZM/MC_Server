@@ -43,7 +43,9 @@ def _now():
 
 
 def _record(value, *, now=None):
-    if not isinstance(value,dict) or set(value)!={'user_id','device_key','expires'}:
+    if not isinstance(value,dict) or set(value) not in ({'user_id','device_key','expires'}, {'user_id','device_key','expires','auth_version'}):
+        raise ValueError(INVALID_ERROR)
+    if 'auth_version' in value and (not isinstance(value['auth_version'],str) or not _HASH.fullmatch(value['auth_version'])):
         raise ValueError(INVALID_ERROR)
     if not isinstance(value['user_id'],str) or not _USER.fullmatch(value['user_id']):
         raise ValueError(INVALID_ERROR)

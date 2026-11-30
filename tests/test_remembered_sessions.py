@@ -47,6 +47,13 @@ class RememberedSessionsTests(unittest.TestCase):
         restored['user_id'] = 'f'*32
         self.assertEqual(self.store.get(self.token),self.session)
 
+    def test_credential_version_round_trips_without_storing_a_password(self):
+        record=dict(self.session,auth_version=hashlib.sha256(b'fixture credential version').hexdigest())
+        self.store.save(self.token,record)
+        self.assertEqual(remembered.RememberedSessions(self.path).get(self.token),record)
+        for invalid in (None,123,'bad'):
+            with self.assertRaises(ValueError):self.store.save(self.second_token,dict(self.session,auth_version=invalid))
+
     def test_unknown_or_expired_get_never_writes(self):
         self.assertIsNone(self.store.get(self.token))
         self.assertFalse(self.path.exists())

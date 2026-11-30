@@ -544,8 +544,10 @@ class Application:
                     self.sessions.pop(token,None)
                     return None
             if session and self.users:
-                user = self.users.get(session['user_id'])
-                if user is None:
+                with self.users.lock:
+                    user = self.users.get(session['user_id'])
+                    version = self.users.credential_tag(session['user_id']) if user else None
+                if user is None or not session.get('auth_version') or not hmac.compare_digest(session['auth_version'],version):
                     self.sessions.pop(token, None)
                     return None
                 session['user'] = user
@@ -563,7 +565,9 @@ class Application:
             now = time.time()
             user = None
             if self.users:
-                user = self.users.authenticate(username, password)
+                with self.users.lock:
+                    user = self.users.authenticate(username, password)
+                    version = self.users.credential_tag(user['id']) if user else None
                 valid = user is not None
             else:
                 # Compatibility for explicitly configured legacy installations.
@@ -585,11 +589,11 @@ class Application:
                 raise ValueError('Remembered login requires a verified device')
             session = {'csrf': csrf, 'expires': now + (30*24*3600 if remember else 8*3600)}
             if user:
-                session.update(user_id=user['id'], user=user)
+                session.update(user_id=user['id'], user=user, auth_version=version)
             if identity:
                 session['device_key'] = identity['key']
             if remember:
-                self.remembered.save(token,{key:session[key] for key in ('user_id','device_key','expires')})
+                self.remembered.save(token,{key:session[key] for key in ('user_id','device_key','expires','auth_version')})
                 session['remembered'] = True
             self.sessions[token] = session
             return 200, token, csrf
@@ -782,6 +786,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        if self.path == '/api/account/password':
+            if not self.app.users or set(payload)!={'current_password','new_password','confirm_password'} or any(not isinstance(payload[key],str) or len(payload[key])>128 for key in payload):
+                return self.respond(400, {'error':'请填写当前密码及两次新密码'})
+            if payload['new_password'] != payload['confirm_password']:
+                return self.respond(400, {'error':'两次输入的新密码不一致'})
+            try:
+                with self.app.lock:
+                    self.app.users.change_password(session['user_id'],payload['current_password'],payload['new_password'])
+                    self.app.sessions = {key:value for key,value in self.app.sessions.items() if value.get('user_id')!=session['user_id']}
+                    if self.app.remembered:
+                        try:
+                            self.app.remembered.delete_user(session['user_id'])
+                        except (ValueError,OSError):
+                            # The changed credential version already rejects all
+                            # old tokens, even if their disk cleanup must wait.
+                            LOG.warning('Old remembered-login cleanup deferred after password change')
+                return self.respond(200, {'message':'密码已修改，请重新登录'},cookie='__Host-mcstart=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict')
+            except ValueError as error:
+                return self.respond(400, {'error':str(error)})
+            except OSError:
+                return self.respond(503, {'error':'密码暂时无法保存，请稍后重试'})
         if self.path in {'/api/users', '/api/users/delete', '/api/users/role'}:
             if not self.app.users:
                 return self.respond(403, {'error': '只有管理员可以管理用户'})

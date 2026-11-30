@@ -71,3 +71,4 @@ main:has(#login:not([hidden])) .github-link svg{width:16px;height:16px}
   main:has(#login:not([hidden])) #login-form>button{padding:7px 12px}
   main:has(#login:not([hidden])) footer{padding-top:8px}
 }
+#password-dialog{width:min(440px,calc(100vw - 36px));max-height:calc(100vh - 36px);overflow:auto;border:1px solid #c6cec5;border-radius:14px;padding:28px;color:#20312a;box-shadow:0 16px 60px #0003}#password-dialog::backdrop{background:#0006}#password-dialog h2{font-size:20px;margin:0 0 12px}#password-help{color:#61705e;font-size:13px;margin:0 0 20px}#password-message{font-size:14px;color:#664821;min-height:22px}.password-actions{display:flex;justify-content:flex-end;gap:10px}.account-controls{flex-wrap:wrap}

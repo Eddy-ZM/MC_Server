@@ -20,7 +20,7 @@ class Element {
   setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   showModal() { this.open = true; this.showCount++; }
-  close() { this.open = false; }
+  close() { const opened=this.open;this.open = false;if(opened&&typeof this.onclose==='function')this.onclose(); }
   focus() {}
   set innerHTML(value) { throw new Error('Untrusted HTML rendering is forbidden'); }
 }
@@ -49,6 +49,7 @@ function makeEnvironment(login = true, browser = {}, options = {}) {
       if (url.startsWith('/api/logs/')) return response({id: url.split('/').pop(), text: 'Initial log', exists: true, updated_at: 1000, truncated: false});
       if (url === '/api/start') return response({message: '已启动'}, 202);
       if (url === '/api/logout') return response({});
+      if (url === '/api/account/password') return response({message:'密码已修改，请重新登录'});
       throw new Error('Unexpected endpoint: ' + url);
     }});
   env.sessionReply = options.sessionReply;
@@ -71,6 +72,13 @@ function deviceRecord(user='player',overrides={}){
   const last={tailscale:{...first.tailscale,hostname:'Current Laptop'},browser:{...first.browser,ua:'Fixture browser 2',device_memory:16}};
   return{id:'device-1',user_id:user,username:'Player',first_seen:1767225600,last_seen:'2026-02-01T12:00:00Z',first_device:first,last_device:last,...overrides};
 }
+function fillPasswordForm(env,current='fixture-current',next='fixture-new-password',confirmation=next){
+  env.$('current-password').value=current;env.$('new-password').value=next;env.$('confirm-password').value=confirmation;
+}
+function assertEmptyPasswordForm(env){
+  for(const id of ['current-password','new-password','confirm-password'])assert.equal(env.$(id).value,'',id+' must be cleared');
+}
+function submitPassword(env){return env.$('password-form').onsubmit({preventDefault(){}});}
 
 (async () => {
   let passed = 0;
@@ -154,6 +162,82 @@ function deviceRecord(user='player',overrides={}){
       assert.equal(env.$('login').hidden,action==='login');
       assert.equal(env.calls.filter(call=>call.url==='/api/status').length,action==='login'?1:0);
     }
+  });
+  await test('standard users can change their own password with CSRF and must explicitly log in again afterward',async()=>{
+    const env=makeEnvironment();await settle();assert.equal(env.$('change-password').hidden,false);
+    env.$('change-password').onclick();assert.equal(env.$('password-dialog').open,true);fillPasswordForm(env);
+    await submitPassword(env);
+    const request=env.calls.find(call=>call.url==='/api/account/password');assert.ok(request);
+    assert.deepEqual(JSON.parse(request.options.body),{current_password:'fixture-current',new_password:'fixture-new-password',confirm_password:'fixture-new-password'});
+    assert.equal(request.options.headers['X-CSRF-Token'],'csrf-fixture');assert.equal(request.options.credentials,'same-origin');
+    assertEmptyPasswordForm(env);assert.equal(env.$('password-dialog').open,false);assert.equal(env.$('change-password').hidden,true);
+    assert.equal(env.$('login').hidden,false);assert.equal(env.$('user-picker').hidden,false);assert.equal(env.$('message').textContent,'密码已修改，请重新登录');
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1,'Password change must not try remembered-session recovery');
+    assert.ok(env.calls.filter(call=>call.url==='/api/users').length>=1);
+  });
+  await test('password confirmation and current or new password bounds reject invalid forms before POST',async()=>{
+    const env=makeEnvironment();await settle();env.$('change-password').onclick();
+    for(const values of [['','valid-pass','valid-pass'],['c'.repeat(129),'valid-pass','valid-pass'],['current','short','short'],['current','n'.repeat(129),'n'.repeat(129)],['current','valid-pass','different-pass']]){
+      fillPasswordForm(env,...values);await submitPassword(env);assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0);
+      assert.ok(env.$('password-message').textContent.length>0);
+    }
+    assert.ok(html.includes('新密码需为 8–128 个字符'));
+    for(const size of [8,128]){
+      const boundary=makeEnvironment();await settle();boundary.$('change-password').onclick();fillPasswordForm(boundary,'c','x'.repeat(size));await submitPassword(boundary);
+      assert.equal(boundary.calls.filter(call=>call.url==='/api/account/password').length,1);
+    }
+  });
+  await test('password submission prevents duplicates and server errors remain safe with manual retry only',async()=>{
+    const env=makeEnvironment();await settle();env.$('change-password').onclick();fillPasswordForm(env);
+    const pending=deferred();env.routes.set('/api/account/password',()=>pending.promise);const first=submitPassword(env);await submitPassword(env);
+    assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,1);assert.equal(env.$('password-submit').disabled,true);
+    pending.resolve(response({error:'<img src=x> 当前密码不正确'},403));await first;
+    assert.equal(env.$('password-dialog').open,true);assert.equal(env.$('password-submit').disabled,false);
+    assert.ok(env.$('password-message').textContent.includes('<img src=x> 当前密码不正确'));assert.equal(env.$('login').hidden,true);
+    await settle();assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,1);
+    env.routes.set('/api/account/password',()=>response({ok:true}));await submitPassword(env);
+    assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,2);assertEmptyPasswordForm(env);
+  });
+  await test('cancel close and Escape clear password fields and reopening never restores prior input',async()=>{
+    const env=makeEnvironment();await settle();
+    for(const action of ['cancel','close','escape']){
+      env.$('change-password').onclick();fillPasswordForm(env);env.$('password-message').textContent='private error';
+      if(action==='cancel')env.$('cancel-password').onclick();
+      if(action==='close')env.$('password-dialog').close();
+      if(action==='escape'){env.$('password-dialog').oncancel({});env.$('password-dialog').close();}
+      assertEmptyPasswordForm(env);assert.equal(env.$('password-message').textContent,'');assert.equal(env.$('password-dialog').open,false);
+      env.$('change-password').onclick();assertEmptyPasswordForm(env);env.$('cancel-password').onclick();
+    }
+    assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0);
+  });
+  await test('logout and expired sessions close the password dialog and remove every secret field',async()=>{
+    for(const action of ['logout','expired']){
+      const env=makeEnvironment();await settle();env.$('change-password').onclick();fillPasswordForm(env);
+      if(action==='logout')await env.$('logout').onclick();
+      else {env.routes.set('/api/status',()=>response({error:'登录已过期'},401));await env.context.refreshStatus();}
+      assertEmptyPasswordForm(env);assert.equal(env.$('password-dialog').open,false);assert.equal(env.$('change-password').hidden,true);
+    }
+  });
+  await test('password endpoint session expiry clears dialog while late responses never overwrite a new login',async()=>{
+    const expired=makeEnvironment();await settle();expired.$('change-password').onclick();fillPasswordForm(expired);
+    expired.routes.set('/api/account/password',()=>response({error:'登录已过期'},401));await submitPassword(expired);
+    assertEmptyPasswordForm(expired);assert.equal(expired.$('login').hidden,false);assert.equal(expired.$('password-dialog').open,false);
+    for(const responseStatus of [200,403]){
+      const env=makeEnvironment();await settle();env.$('change-password').onclick();fillPasswordForm(env);
+      const pending=deferred();env.routes.set('/api/account/password',()=>pending.promise);const request=submitPassword(env);
+      env.context.loggedIn(false);
+      env.context.loggedIn(true,{id:'other',username:'Other Player',role:'user'});
+      pending.resolve(response(responseStatus===200?{ok:true}:{error:'Old password error'},responseStatus));await request;
+      assert.equal(env.$('current-user').textContent,'Other Player');assert.equal(env.$('login').hidden,true);assertEmptyPasswordForm(env);
+      assert.equal(env.$('password-message').textContent,'');assert.equal(env.$('message').textContent.includes('密码已修改'),false);
+      assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    }
+  });
+  await test('anonymous callers cannot open or invoke password change even with filled fields',async()=>{
+    const env=makeEnvironment(false);await settle();assert.equal(env.$('change-password').hidden,true);
+    env.$('change-password').onclick();assert.equal(env.$('password-dialog').open,false);
+    fillPasswordForm(env);await submitPassword(env);assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0);
   });
   await test('login sends only bounded basic device fields and never supplies a client-side User-Agent',async()=>{
     const env=makeEnvironment(false,{navigator:{platform:'Win32',language:'zh-CN',hardwareConcurrency:16,deviceMemory:0.5,maxTouchPoints:0},screen:{width:1920,height:1080,colorDepth:24},Intl:{DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:'Europe/London'})})}});await settle();

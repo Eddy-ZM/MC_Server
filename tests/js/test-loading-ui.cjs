@@ -46,7 +46,7 @@ class Element {
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(node => node !== this); }
   querySelector(tag) { return this.children.find(node => node.tagName === tag); }
   showModal() { this.open = true; }
-  close() { this.open = false; }
+  close() { const opened=this.open;this.open = false;if(opened&&typeof this.onclose==='function')this.onclose(); }
   click() {
     if (this.disabled) return;
     const event = {target: this, currentTarget: this, preventDefault() {}};

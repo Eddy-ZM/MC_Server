@@ -289,6 +289,112 @@ class UserStoreTests(unittest.TestCase):
         self.store.delete(account['id'])
         self.assertIsNone(self.store.get(account['id']))
 
+    def test_change_password_rotates_salt_hash_and_tag_preserving_public_identity(self):
+        account = self.store.create('PlayerOne',self.password,'ActualPlayer')
+        before = json.loads(self.path.read_text('utf-8'))['users'][0]
+        old_tag = self.store.credential_tag(account['id'])
+        self.assertRegex(old_tag,r'^[a-f0-9]{64}$')
+        changed = self.store.change_password(account['id'],self.password,self.other_password)
+        after = json.loads(self.path.read_text('utf-8'))['users'][0]
+        self.assertEqual(changed,account)
+        self.assertNotEqual(after['salt'],before['salt'])
+        self.assertNotEqual(after['password_hash'],before['password_hash'])
+        self.assertEqual(len(bytes.fromhex(after['salt'])),32)
+        self.assertEqual(after['iterations'],600000)
+        self.assertEqual({key:value for key,value in before.items() if key not in ('salt','password_hash')},
+                         {key:value for key,value in after.items() if key not in ('salt','password_hash')})
+        self.assertNotEqual(self.store.credential_tag(account['id']),old_tag)
+        self.assertIsNone(self.store.authenticate('PlayerOne',self.password))
+        self.assertEqual(self.store.authenticate('PlayerOne',self.other_password),account)
+        reopened = users.UserStore(self.path)
+        self.assertEqual(reopened.credential_tag(account['id']),self.store.credential_tag(account['id']))
+        self.assertEqual(reopened.authenticate('PlayerOne',self.other_password),account)
+
+    def test_credential_tag_does_not_change_with_role_or_appear_in_public_fields(self):
+        account = self.store.create('PlayerOne',self.password)
+        before = self.store.credential_tag(account['id'])
+        self.store.set_role(account['id'],'admin')
+        self.assertEqual(self.store.credential_tag(account['id']),before)
+        for record in (self.store.get(account['id']),self.store.authenticate('PlayerOne',self.password),self.store.public_list(admin=True)[0]):
+            self.assertEqual(set(record),{'id','username','role','minecraft_name'})
+            self.assertNotIn(before,json.dumps(record))
+
+    def test_all_roles_including_named_admin_accounts_can_change_own_password(self):
+        self.store.bootstrap([{'username':'Admin','password':self.password,'role':'admin'},
+                              {'username':'EdwardMu','password':self.password,'role':'user'}])
+        for account in self.store.public_list(admin=True):
+            with self.subTest(username=account['username']):
+                self.assertEqual(self.store.change_password(account['id'],self.password,self.other_password),account)
+                self.assertEqual(self.store.authenticate(account['username'],self.other_password),account)
+
+    def test_wrong_current_or_invalid_new_password_never_changes_credentials(self):
+        account = self.store.create('PlayerOne',self.password)
+        before = self.path.read_bytes()
+        tag = self.store.credential_tag(account['id'])
+        for current in (self.other_password,None,'x'*7,'x'*129):
+            with self.subTest(current_type=type(current).__name__),self.assertRaisesRegex(ValueError,'当前密码'):
+                self.store.change_password(account['id'],current,secrets.token_urlsafe(18))
+        for new in (None,'x'*7,'x'*129,'\ud800'*8):
+            with self.subTest(new_type=type(new).__name__),self.assertRaises(ValueError):
+                self.store.change_password(account['id'],self.password,new)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.store.credential_tag(account['id']),tag)
+
+    def test_change_password_targets_only_immutable_id_and_rejects_unknown(self):
+        first = self.store.create('FirstPlayer',self.password)
+        second = self.store.create('SecondPlayer',self.other_password)
+        before = self.path.read_bytes()
+        for account_id in ('f'*32,'FirstPlayer',None,[],42):
+            with self.subTest(account_id_type=type(account_id).__name__),self.assertRaisesRegex(ValueError,'不存在'):
+                self.store.change_password(account_id,self.password,secrets.token_urlsafe(18))
+        with self.assertRaisesRegex(ValueError,'当前密码'):
+            self.store.change_password(second['id'],self.password,secrets.token_urlsafe(18))
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertIsNone(self.store.credential_tag('f'*32))
+        self.assertIsNone(self.store.credential_tag(first['username']))
+
+    def test_change_password_failed_atomic_write_retains_old_tag_and_password(self):
+        account = self.store.create('PlayerOne',self.password)
+        before = self.path.read_bytes()
+        tag = self.store.credential_tag(account['id'])
+        with patch.object(users.os,'replace',side_effect=OSError('synthetic credential write failure')):
+            with self.assertRaisesRegex(ValueError,'保存失败'):
+                self.store.change_password(account['id'],self.password,self.other_password)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.store.credential_tag(account['id']),tag)
+        self.assertEqual(self.store.authenticate('PlayerOne',self.password),account)
+        self.assertIsNone(self.store.authenticate('PlayerOne',self.other_password))
+        self.assertEqual(list(self.path.parent.glob('*.tmp')),[])
+
+    def test_concurrent_old_password_changes_across_instances_have_one_winner(self):
+        account = self.store.create('PlayerOne',self.password)
+        barrier = threading.Barrier(2)
+        results = []
+        new_passwords = [secrets.token_urlsafe(18),secrets.token_urlsafe(18)]
+        def change(new_password):
+            store = users.UserStore(self.path)
+            barrier.wait(timeout=5)
+            try:
+                store.change_password(account['id'],self.password,new_password)
+                results.append(new_password)
+            except ValueError:
+                results.append(None)
+        threads = [threading.Thread(target=change,args=(value,)) for value in new_passwords]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(timeout=10)
+        self.assertEqual(len(results),2)
+        winners = [value for value in results if value is not None]
+        self.assertEqual(len(winners),1)
+        self.assertEqual(self.store.authenticate('PlayerOne',winners[0]),account)
+        self.assertIsNone(self.store.authenticate('PlayerOne',self.password))
+
+    def test_change_password_methods_allow_nested_store_rlock(self):
+        account = self.store.create('PlayerOne',self.password)
+        with self.store.lock:
+            tag = self.store.credential_tag(account['id'])
+            self.store.change_password(account['id'],self.password,self.other_password)
+            self.assertNotEqual(self.store.credential_tag(account['id']),tag)
+
 
 if __name__=='__main__':
     unittest.main()
