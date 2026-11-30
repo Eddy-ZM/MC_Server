@@ -740,21 +740,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
-        if self.path in {'/api/users', '/api/users/delete'}:
-            if not self.app.users or session.get('user', {}).get('role') != 'admin':
-                return self.respond(403, {'error': '只有 Admin 可以管理用户'})
+        if self.path in {'/api/users', '/api/users/delete', '/api/users/role'}:
+            if not self.app.users:
+                return self.respond(403, {'error': '只有管理员可以管理用户'})
             try:
-                if self.path == '/api/users':
-                    if set(payload) not in ({'username', 'password', 'minecraft_name'}, {'username', 'password'}):
-                        return self.respond(400, {'error': '请求格式不正确'})
-                    user = self.app.users.create(payload['username'], payload['password'], payload.get('minecraft_name'))
-                    return self.respond(201, {'user': user})
-                if set(payload) != {'id'} or not isinstance(payload['id'], str):
-                    return self.respond(400, {'error': '请求格式不正确'})
-                self.app.users.delete(payload['id'])
-                with self.app.lock:
-                    self.app.sessions = {key: value for key, value in self.app.sessions.items() if value.get('user_id') != payload['id']}
-                return self.respond(200, {'message': '用户已删除'})
+                deleted_id = None
+                # Re-read authority while holding the same lock as the mutation.
+                # A concurrently demoted administrator cannot use a stale role.
+                with self.app.users.lock:
+                    actor = self.app.users.get(session.get('user_id'))
+                    if not actor or actor['role'] != 'admin':
+                        return self.respond(403, {'error': '只有管理员可以管理用户'})
+                    if self.path == '/api/users':
+                        if set(payload) not in ({'username', 'password', 'minecraft_name'}, {'username', 'password'}):
+                            return self.respond(400, {'error': '请求格式不正确'})
+                        user = self.app.users.create(payload['username'], payload['password'], payload.get('minecraft_name'))
+                        code, result = 201, {'user': user}
+                    elif self.path == '/api/users/role':
+                        if set(payload) != {'id','role'} or not isinstance(payload['id'],str) or not isinstance(payload['role'],str):
+                            return self.respond(400, {'error': '请求格式不正确'})
+                        user = self.app.users.set_role(payload['id'], payload['role'])
+                        code, result = 200, {'user': user, 'message':'用户权限已更新'}
+                    else:
+                        if set(payload) != {'id'} or not isinstance(payload['id'], str):
+                            return self.respond(400, {'error': '请求格式不正确'})
+                        self.app.users.delete(payload['id'])
+                        deleted_id = payload['id']
+                        code, result = 200, {'message': '用户已删除'}
+                if deleted_id:
+                    with self.app.lock:
+                        self.app.sessions = {key: value for key, value in self.app.sessions.items() if value.get('user_id') != deleted_id}
+                return self.respond(code, result)
             except ValueError as error:
                 return self.respond(400, {'error': str(error)})
             except OSError:

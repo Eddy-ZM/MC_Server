@@ -208,6 +208,87 @@ class UserStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'硬链接'):
             self.store.public_list()
 
+    def test_set_role_promotes_and_demotes_without_changing_identity_or_password(self):
+        self.seed()
+        account = next(user for user in self.store.public_list(admin=True) if user['username']=='PlayerOne')
+        before = next(record for record in json.loads(self.path.read_text('utf-8'))['users'] if record['id']==account['id'])
+        with patch.object(users,'_hash') as hashing:
+            promoted = self.store.set_role(account['id'],'admin')
+            hashing.assert_not_called()
+        self.assertEqual(promoted,dict(account,role='admin'))
+        after = next(record for record in json.loads(self.path.read_text('utf-8'))['users'] if record['id']==account['id'])
+        self.assertEqual({key:value for key,value in before.items() if key!='role'},
+                         {key:value for key,value in after.items() if key!='role'})
+        self.assertEqual(users.UserStore(self.path).get(account['id'])['role'],'admin')
+        self.assertEqual(self.store.authenticate('PlayerOne',self.other_password)['id'],account['id'])
+        self.assertEqual(self.store.set_role(account['id'],'user'),account)
+        self.assertEqual(users.UserStore(self.path).authenticate('PlayerOne',self.other_password),account)
+
+    def test_set_role_validates_role_and_account_without_writing(self):
+        account = self.store.create('Existing',self.password)
+        before = self.path.read_bytes()
+        for role in ('owner','ADMIN','User','',None,1,True,[],{}):
+            with self.subTest(role=role),self.assertRaisesRegex(ValueError,'权限'):
+                self.store.set_role(account['id'],role)
+        for account_id in ('f'*32,'missing',None,[],42):
+            with self.subTest(account_id=account_id),self.assertRaisesRegex(ValueError,'不存在'):
+                self.store.set_role(account_id,'admin')
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_set_role_builtin_admin_is_case_insensitive_and_cannot_be_demoted(self):
+        for name in ('Admin','ADMIN','aDmIn'):
+            with self.subTest(name=name):
+                path = self.root/(name+'-roles.json')
+                store = users.UserStore(path)
+                store.bootstrap([{'username':name,'password':self.password,'role':'admin'},
+                                 {'username':'OtherAdmin','password':self.other_password,'role':'admin'}])
+                admin = store.authenticate(name,self.password)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError,'内置 Admin'):
+                    store.set_role(admin['id'],'user')
+                self.assertEqual(path.read_bytes(),before)
+                self.assertEqual(store.set_role(admin['id'],'admin'),admin)
+
+    def test_set_role_last_admin_protection_for_legacy_store_without_builtin_admin(self):
+        self.store.bootstrap([{'username':'LegacyOwner','password':self.password,'role':'admin'}])
+        owner = self.store.public_list(admin=True)[0]
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,'最后一个管理员'):
+            self.store.set_role(owner['id'],'user')
+        self.assertEqual(self.path.read_bytes(),before)
+        another = self.store.create('OtherOwner',self.other_password)
+        self.store.set_role(another['id'],'admin')
+        self.assertEqual(self.store.set_role(owner['id'],'user')['role'],'user')
+
+    def test_set_role_atomic_replace_failure_rolls_back_role_and_authentication(self):
+        account = self.store.create('Existing',self.password)
+        before = self.path.read_bytes()
+        with patch.object(users.os,'replace',side_effect=OSError('synthetic write failure')):
+            with self.assertRaisesRegex(ValueError,'保存失败'):
+                self.store.set_role(account['id'],'admin')
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.store.get(account['id']),account)
+        self.assertEqual(self.store.authenticate('Existing',self.password),account)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')),[])
+
+    def test_set_role_unchanged_role_returns_safe_user_without_rewriting(self):
+        account = self.store.create('Existing',self.password)
+        with patch.object(self.store,'_write') as writing:
+            result = self.store.set_role(account['id'],'user')
+        writing.assert_not_called()
+        self.assertEqual(result,account)
+        self.assertEqual(set(result),{'id','username','role','minecraft_name'})
+
+    def test_nonbuiltin_admin_must_be_demoted_before_deletion(self):
+        self.seed()
+        account = next(user for user in self.store.public_list(admin=True) if user['username']=='PlayerOne')
+        self.store.set_role(account['id'],'admin')
+        with self.assertRaisesRegex(ValueError,'管理员'):
+            self.store.delete(account['id'])
+        self.store.set_role(account['id'],'user')
+        self.store.delete(account['id'])
+        self.assertIsNone(self.store.get(account['id']))
+
 
 if __name__=='__main__':
     unittest.main()

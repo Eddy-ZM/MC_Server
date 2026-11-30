@@ -105,6 +105,10 @@ function loggedIn(active, user) {
   $('current-user').textContent = active && currentUser ? currentUser.username + (currentUser.role === 'admin' ? ' · 管理员' : '') : '';
   const admin = Boolean(active && currentUser && currentUser.role === 'admin');
   $('user-admin').hidden = !admin;
+  if (previousAdmin && !admin) {
+    usersVersion++; $('admin-users').replaceChildren();
+    $('new-user-password').value = ''; $('new-username').value = ''; $('new-minecraft-name').value = '';
+  }
   if (admin && (!previousAdmin || previousId !== currentUser.id)) void refreshUsers();
   if (!active) {
     usersVersion++; selectedUser = null; $('password').value = ''; $('selected-username').textContent = '';
@@ -159,10 +163,20 @@ async function refreshUsers() {
       $('admin-users').replaceChildren();
       for (const user of users) {
         const row = document.createElement('div'), label = document.createElement('span'), remove = document.createElement('button');
+        const controls = document.createElement('div'), role = document.createElement('select'), save = document.createElement('button');
         row.className = 'admin-user-row'; remove.type = 'button'; remove.className = 'secondary';
         label.textContent = user.username + (user.minecraft_name ? ' · ' + user.minecraft_name : '') + (user.role === 'admin' ? ' · 管理员' : '');
-        remove.textContent = user.role === 'admin' ? '管理员' : '删除'; remove.disabled = user.role === 'admin';
-        remove.onclick = () => deleteUser(user); row.append(label, remove); $('admin-users').append(row);
+        remove.textContent = user.role === 'admin' ? '管理员' : '删除'; remove.disabled = user.role === 'admin' || protectedAdmin(user);
+        controls.className = 'user-role-controls'; role.setAttribute('aria-label', user.username + '的用户权限');
+        for (const [value, text] of [['user', '标准用户'], ['admin', '管理员']]) {
+          const option = document.createElement('option'); option.value = value; option.textContent = text; role.append(option);
+        }
+        role.value = user.role === 'admin' ? 'admin' : 'user'; role.disabled = protectedAdmin(user);
+        save.type = 'button'; save.className = 'secondary'; save.textContent = '保存权限'; save.disabled = true;
+        role.onchange = () => { save.disabled = userActionBusy || protectedAdmin(user) || role.value === user.role; };
+        save.onclick = () => changeUserRole(user, role.value, {role, save});
+        controls.append(role, save);
+        remove.onclick = () => deleteUser(user); row.append(label, remove, controls); $('admin-users').append(row);
       }
     }
   } catch (error) {
@@ -173,9 +187,38 @@ async function refreshUsers() {
   } finally { if (version === usersVersion) $('refresh-users').disabled = false; }
 }
 
+function protectedAdmin(user) {
+  return String(user.username || '').trim().toLowerCase() === 'admin';
+}
+
+async function changeUserRole(user, role, controls) {
+  if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
+  if (!['user', 'admin'].includes(role) || role === user.role) return;
+  if (protectedAdmin(user) && role !== 'admin') { $('user-admin-message').textContent = 'Admin 账号不能降为标准用户。'; return; }
+  const label = role === 'admin' ? '管理员' : '标准用户';
+  if (!window.confirm('确定将用户“' + user.username + '”的权限改为“' + label + '”吗？')) return;
+  userActionBusy = true; const version = authVersion;
+  if (controls) { controls.role.disabled = true; controls.save.disabled = true; }
+  try {
+    const data = await request('/api/users/role', {id:user.id, role});
+    if (version !== authVersion) return;
+    if (data.user && data.user.id === currentUser.id) {
+      authVersion++; loggedIn(true, data.user);
+    }
+    $('user-admin-message').textContent = '“' + user.username + '”的权限已改为' + label + '。';
+    if (currentUser && currentUser.role === 'admin') await refreshUsers();
+    else message('你的权限已改为标准用户。', 5000);
+  } catch (error) {
+    if (version === authVersion) $('user-admin-message').textContent = error.message;
+  } finally {
+    userActionBusy = false;
+    if (controls) { controls.role.disabled = protectedAdmin(user); controls.save.disabled = controls.role.disabled || controls.role.value === user.role; }
+  }
+}
+
 async function deleteUser(user) {
   if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
-  if (user.role === 'admin') { $('user-admin-message').textContent = '管理员用户不能删除。'; return; }
+  if (user.role === 'admin' || protectedAdmin(user)) { $('user-admin-message').textContent = '管理员用户不能删除，请先将其改为标准用户；Admin 账号不能删除。'; return; }
   if (!window.confirm('确定删除用户“' + user.username + '”吗？')) return;
   userActionBusy = true; const version = authVersion;
   try {

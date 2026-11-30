@@ -212,3 +212,24 @@ class UserStore:
             if record['role']=='admin':
                 raise ValueError('管理员账号不能删除')
             self._write([item for item in records if item['id']!=account_id])
+
+    def set_role(self, account_id, role):
+        """Change only the stored role, retaining identity and password material."""
+        if not isinstance(account_id,str) or not _ID.fullmatch(account_id):
+            raise ValueError('账号不存在')
+        if not isinstance(role,str) or role not in ('user','admin'):
+            raise ValueError('账号权限须为 admin 或 user')
+        with self.lock:
+            records = self._read()
+            record = next((item for item in records if item['id']==account_id),None)
+            if record is None:
+                raise ValueError('账号不存在')
+            if record['username'].casefold()=='admin' and role!='admin':
+                raise ValueError('内置 Admin 账号不能降为普通用户')
+            if record['role']==role:
+                return _public(record)
+            if record['role']=='admin' and role=='user' and sum(item['role']=='admin' for item in records)<=1:
+                raise ValueError('不能降级最后一个管理员账号')
+            record['role'] = role
+            self._write(records)
+            return _public(record)

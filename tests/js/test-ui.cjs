@@ -172,8 +172,58 @@ function hanging(options) {
     env.$('new-username').value='Bad';env.$('new-user-password').value='fixture';env.$('new-minecraft-name').value='BadMC';
     await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
     await env.context.deleteUser({id:'player',username:'Player',role:'user'});
+    await env.context.changeUserRole({id:'player',username:'Player',role:'user'},'admin');
     assert.equal(env.calls.filter(call=>call.url.startsWith('/api/users')&&call.options.method==='POST').length,0);
     assert.equal(env.$('user-admin').hidden,true);
+  });
+  await test('all administrators can change another user role with confirmation csrf and busy protection',async()=>{
+    const env=makeEnvironment();await settle();env.user={id:'moderator',username:'Moderator',role:'admin'};
+    env.users=[{id:'player',username:'Player',role:'user'},env.user];await env.context.refreshStatus();await settle();
+    assert.equal(env.$('user-admin').hidden,false);
+    const controls=env.$('admin-users').children[0].children[2],select=controls.children[0],save=controls.children[1];
+    assert.equal(select.value,'user');assert.equal(save.disabled,true);
+    select.value='admin';select.onchange();assert.equal(save.disabled,false);
+    env.confirmValue=false;await save.onclick();assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,0);
+    env.confirmValue=true;const pending=deferred();env.routes.set('/api/users/role',()=>pending.promise);
+    const first=save.onclick();await env.context.changeUserRole(env.users[0],'admin');
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);assert.equal(select.disabled,true);assert.equal(save.disabled,true);
+    const request=env.calls.find(call=>call.url==='/api/users/role');assert.deepEqual(JSON.parse(request.options.body),{id:'player',role:'admin'});
+    assert.equal(request.options.headers['X-CSRF-Token'],'csrf-fixture');assert.ok(env.confirms.at(-1).includes('Player')&&env.confirms.at(-1).includes('管理员'));
+    env.users[0]={...env.users[0],role:'admin'};pending.resolve(response({user:env.users[0]}));await first;
+    assert.equal(env.$('admin-users').children[0].children[2].children[0].value,'admin');
+    assert.equal(env.$('admin-users').children[0].children[1].disabled,true);
+    assert.ok(env.$('current-user').textContent.includes('Moderator'));
+  });
+  await test('Admin account is case-insensitively protected against downgrade and deletion',async()=>{
+    const env=makeEnvironment();await settle();env.user={id:'moderator',username:'Moderator',role:'admin'};
+    env.users=[{id:'root',username:'aDmIn',role:'admin'}];await env.context.refreshStatus();await settle();
+    const row=env.$('admin-users').children[0];assert.equal(row.children[2].children[0].disabled,true);
+    await env.context.changeUserRole(env.users[0],'user');await env.context.deleteUser(env.users[0]);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/role'||call.url==='/api/users/delete').length,0);
+    assert.ok(env.$('user-admin-message').textContent.includes('不能删除'));
+  });
+  await test('administrator can downgrade self and immediately loses management controls and stale status cannot restore them',async()=>{
+    const env=makeEnvironment();await settle();env.user={id:'mod',username:'Moderator',role:'admin'};
+    env.users=[env.user];await env.context.refreshStatus();await settle();
+    const oldStatus=deferred();env.routes.set('/api/status',()=>oldStatus.promise);const refresh=env.context.refreshStatus();
+    env.routes.set('/api/users/role',()=>response({user:{id:'mod',username:'Moderator',role:'user'}}));
+    await env.context.changeUserRole(env.user,'user');
+    assert.equal(env.$('user-admin').hidden,true);assert.equal(env.$('admin-users').children.length,0);
+    assert.equal(env.$('current-user').textContent,'Moderator');assert.ok(env.$('message').textContent.includes('标准用户'));
+    oldStatus.resolve(response({csrf:'csrf-fixture',servers:env.servers,user:env.user}));await refresh;
+    assert.equal(env.$('user-admin').hidden,true);
+    await env.context.changeUserRole({id:'player',username:'Player',role:'user'},'admin');
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
+  });
+  await test('role errors preserve existing privileges and allow correcting or retrying explicitly',async()=>{
+    const env=makeEnvironment();await settle();env.user={id:'mod',username:'Moderator',role:'admin'};
+    env.users=[{id:'player',username:'Player',role:'user'}];await env.context.refreshStatus();await settle();
+    const controls=env.$('admin-users').children[0].children[2],select=controls.children[0],save=controls.children[1];select.value='admin';select.onchange();
+    env.routes.set('/api/users/role',()=>response({error:'fixture role denied'},403));await save.onclick();
+    assert.ok(env.$('user-admin-message').textContent.includes('fixture role denied'));
+    assert.equal(select.disabled,false);assert.equal(save.disabled,false);assert.equal(env.$('user-admin').hidden,false);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
+    await env.context.changeUserRole(env.users[0],'owner');assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
   });
   await test('anonymous user directory failure is retryable and never starts status polling',async()=>{
     const env=makeEnvironment(false);await settle();

@@ -83,3 +83,32 @@ class UserHTTPTests(test_panel.Fixture):
     def test_production_accounts_never_fall_back_to_old_shared_password(self):
         self.assertEqual(self.request('POST','/api/login',{'username':'Admin','password':self.password})[0],401)
         self.assertEqual(self.request('GET','/users.json')[0],404)
+
+    def test_role_changes_require_admin_csrf_and_exact_schema(self):
+        player=self.login_user('PlayerOne')
+        payload={'id':player['id'],'role':'admin'}
+        self.assertEqual(self.request('POST','/api/users/role',payload)[0],403)
+        admin=self.login_user()
+        self.assertEqual(self.request('POST','/api/users/role',payload,{'X-CSRF-Token':'wrong'})[0],403)
+        for bad in ({'id':player['id'],'role':'owner'},dict(payload,password='bad'),{'id':[],'role':'admin'}, {'id':player['id']}):
+            self.assertEqual(self.request('POST','/api/users/role',bad)[0],400)
+        self.assertEqual(self.request('POST','/api/users/role',{'id':admin['id'],'role':'user'})[0],400)
+        code,data,_=self.request('POST','/api/users/role',payload)
+        self.assertEqual(code,200);self.assertEqual(data['user']['role'],'admin')
+        self.assertNotIn('password',json.dumps(data))
+
+    def test_promote_and_demote_update_existing_session_authority_immediately(self):
+        player=self.login_user('PlayerOne');player_cookie,player_csrf=self.cookie,self.csrf
+        self.login_user();admin_cookie,admin_csrf=self.cookie,self.csrf
+        self.assertEqual(self.request('POST','/api/users/role',{'id':player['id'],'role':'admin'})[0],200)
+        self.cookie,self.csrf=player_cookie,player_csrf
+        self.assertEqual(self.request('GET','/api/status')[1]['user']['role'],'admin')
+        user=self.request('POST','/api/users',{'username':'RoleProbe','password':secrets.token_urlsafe(16)})[1]['user']
+        self.assertEqual(self.request('POST','/api/users/role',{'id':player['id'],'role':'user'})[0],200)
+        self.assertEqual(self.request('GET','/api/status')[1]['user']['role'],'user')
+        self.assertEqual(self.request('POST','/api/users/role',{'id':player['id'],'role':'admin'})[0],403)
+        self.assertEqual(self.request('POST','/api/users/delete',{'id':user['id']})[0],403)
+        self.assertEqual(self.request('POST','/api/users',{'username':'Denied','password':secrets.token_urlsafe(16)})[0],403)
+        self.assertTrue(all(set(u)=={'id','username'} for u in self.request('GET','/api/users')[1]['users']))
+        self.cookie,self.csrf=admin_cookie,admin_csrf
+        self.assertEqual(self.request('POST','/api/users/delete',{'id':user['id']})[0],200)
