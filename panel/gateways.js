@@ -4,13 +4,15 @@
   if (!dialog) return;
   const idPattern = /^[a-z0-9-]{1,40}$/;
   const labels = {unprepared:'尚未准备',checking:'正在检查适配',preparing:'正在准备组件和存档副本',
-    prepared:'组件已准备',enabled:'入口已启用，等待启动',running:'入口运行中',stopping:'正在保存并关闭入口',
+    prepared:'组件已准备',enabled:'入口已启用，等待启动',starting:'大厅正在启动',running:'入口运行中',stopping:'正在保存并关闭入口',
     blocked:'暂时无法启用此入口',failed:'入口准备未完成'};
   const names = {check:'检查适配',prepare:'准备组件和副本',enable:'启用入口',disable:'停用入口',remove:'备份并移除入口'};
   const actions = Object.keys(names);
   let authenticated=false, identity=null, role=null, selected=null, generation=0, loadVersion=0;
   let snapshot=null, loading=false, reading=false, rendered=false, mutation=false, action='', timer=null, statusKnown=false;
   const sectionKeys=new Map();
+  const shownRuntimeFailures=new Set();
+  let lastRuntimeFailure=null;
   let currentTask=null;
   let servers=new Map();
   let hooks={request:null,onBusyChange(){},onUnauthorized(){},refreshStatus(){},isBlocked(){return false;}};
@@ -23,6 +25,46 @@
   }
   function say(text,kind='error',key) {
     if (text) window.PanelNotice.show(publicText(text,'入口操作暂时无法完成。'),{kind,key});
+  }
+  function withAdminContact(text) {
+    if(text.includes('请联系管理员'))return text;
+    return text+(/[。！？.!?]$/.test(text)?'':'。')+'请联系管理员。';
+  }
+  function runtimeFailure(value) {
+    if(!value || typeof value!=='object' || !/^[a-f0-9]{32}$/.test(value.id||'') ||
+       !['lobby','proxy','backend'].includes(value.kind))return null;
+    return {id:value.id,kind:value.kind,message:publicText(value.message,'').trim() ||
+      (value.kind==='lobby'?'大厅启动失败，请查看服务器日志。':'存档入口启动失败，请查看服务器日志。')};
+  }
+  function observeRuntimeFailure(data) {
+    const failure=runtimeFailure(data.failure),key=failure?'gateway-failure:'+selected+':'+failure.id:null;
+    if(!rendered){if(key)shownRuntimeFailures.add(key);}
+    else if(failure && failure.id!==lastRuntimeFailure && !shownRuntimeFailures.has(key)){
+      shownRuntimeFailures.add(key);
+      window.PanelNotice.show(withAdminContact(publicText(servers.get(selected)?.name,'服务器',160)+'：'+failure.message),
+        {kind:'error',key,title:failure.kind==='lobby'?'大厅启动失败':'服务器启动失败'});
+    }
+    lastRuntimeFailure=failure?failure.id:null;
+    return failure;
+  }
+  function progressLabel(progress, fallback) {
+    if(!progress)return fallback;
+    const stages={checking:'适配检查',scanning:'统计待处理文件',downloading:'下载组件',
+      component_validation:'校验组件',components:'组件下载与校验',copying:'创建组件和存档副本',
+      installing:'安装组件',configuring:'配置实例',validating:'校验副本',publishing:'发布副本',
+      complete:'准备完成',finalizing:'完成登记'};
+    const parts=[];
+    if(Object.hasOwn(stages,progress.stage))parts.push(stages[progress.stage]);
+    const percent=Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
+    if(percent!==null)parts.push(String(Math.round(percent*100)/100)+'%（当前步骤）');
+    if(Number.isSafeInteger(progress.completed) && Number.isSafeInteger(progress.total) &&
+       progress.total>0 && progress.completed>=0 && progress.completed<=progress.total){
+      const units={bytes:'字节',items:'项',files:'个文件'};
+      if(Object.hasOwn(units,progress.unit))parts.push(progress.completed+' / '+progress.total+' '+units[progress.unit]);
+    }
+    const message=publicText(progress.message,'').trim();
+    if(message)parts.push(message);
+    return parts.length?parts.join(' · '):fallback;
   }
   function pending() { return Boolean(snapshot && ['checking','preparing'].includes(snapshot.status)); }
   function busy() { return mutation || Boolean(dialog.open && (pending() || currentTask)); }
@@ -49,7 +91,7 @@
     const waiting=currentTask && (currentTask.name==='check'?'适配检查已提交，正在等待检查结果…':'准备任务已提交，正在等待组件和副本准备结果…');
     const fallback=working?(snapshot.status==='checking'?'正在检查适配，请稍候…':snapshot.status==='stopping'?'正在保存并关闭入口，请稍候…':'正在准备组件和存档副本，请稍候…')
       :mutation?(submitting[action]||'正在处理入口操作，请稍候…'):waiting;
-    $('gateway-progress-label').textContent=(progress && publicText(progress.message,'').trim()) || fallback;
+    $('gateway-progress-label').textContent=progressLabel(progress,fallback);
     const percent=progress && Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
     if(percent===null)$('gateway-progress').removeAttribute('value');else $('gateway-progress').value=percent;
   }
@@ -67,7 +109,7 @@
   }
   function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
   function clear() {
-    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;reading=false;rendered=false;currentTask=null;sectionKeys.clear();
+    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;reading=false;rendered=false;currentTask=null;sectionKeys.clear();lastRuntimeFailure=null;
     $('gateway-title').textContent='存档入口';$('gateway-status').textContent='';$('gateway-reason').textContent='';
     $('gateway-status').dataset.state='';$('gateway-reason').dataset.state='';
     $('gateway-address').textContent='';$('gateway-address-section').hidden=true;
@@ -88,14 +130,14 @@
     const name=currentTask.name;
     if(['failed','blocked'].includes(data.status)){
       currentTask=null;
-      const reason=publicText(data.reason,'').trim() || '请联系主机管理员检查具体原因。';
-      say(/^(?:准备失败|适配检查失败|适配检查未通过)[:：]/.test(reason)
-        ? reason : (name==='check'?'适配检查未通过：':'准备失败：')+reason);
+      const reason=publicText(data.reason,'').trim() || '请查看服务器日志。';
+      say(withAdminContact(/^(?:准备失败|适配检查失败|适配检查未通过)[:：]/.test(reason)
+        ? reason : (name==='check'?'适配检查未通过：':'准备失败：')+reason));
     }else if(name==='check'){
       currentTask=null;
       if(data.can_prepare===true || ['prepared','enabled','running'].includes(data.status)){
         say(publicText(data.reason,'') || (data.can_prepare===true?'适配检查完成，可以准备组件和存档副本。':'适配检查完成，已准备的入口副本已保留。'),'success');
-      }else say('适配检查完成，暂时无法准备入口。'+publicText(data.reason,''));
+      }else say(withAdminContact('适配检查完成，暂时无法准备入口。'+publicText(data.reason,'')));
     }else if(['prepared','enabled','running'].includes(data.status)){
       currentTask=null;
       say(data.runtime_verified===true?'组件和存档副本已准备。':'组件和存档副本已准备；还需实际客户端登录及选档验收。','success');
@@ -110,7 +152,8 @@
     if (!data || data.id!==selected || !Object.hasOwn(labels,data.status) || typeof data.enabled!=='boolean')
       throw new Error('入口状态暂不可用，请刷新后重试。');
     const wasBusy=busy();snapshot=data;
-    $('gateway-status').textContent=labels[data.status];
+    const failure=observeRuntimeFailure(data);
+    $('gateway-status').textContent=failure && data.status==='failed'?(failure.kind==='lobby'?'大厅启动未完成':'入口启动未完成'):labels[data.status];
     $('gateway-status').dataset.state=data.status;$('gateway-reason').dataset.state=data.status;
     $('gateway-reason').textContent=publicText(data.reason,'入口状态需由主机管理员检查。');
     const address=typeof data.public_address==='string'?data.public_address:'';
@@ -197,7 +240,7 @@
       if(!active(version,id))return;
       currentTask=null;
       if(error.status===401){hooks.onUnauthorized();close();}
-      else say(error.timeout?'请求超时，结果暂时未知。请刷新入口状态核实，请勿重复提交。':error.message||'入口操作未完成。');
+      else say(error.timeout?'请求超时，结果暂时未知。请刷新入口状态核实，请勿重复提交。':withAdminContact(publicText(error.message,'入口操作未完成。')));
     }finally{
       mutation=false;action='';hooks.onBusyChange();
       if(active(version,id)){updateControls();await refresh();void hooks.refreshStatus();}
@@ -214,7 +257,7 @@
   window.GatewayPanel=Object.freeze({configure(options){hooks={...hooks,...options};},open,close,refresh,isBusy:busy,updateControls,
     setAuthenticated(active,userId,userRole='user'){
       const nextRole=active&&userRole==='admin'?'admin':active?'user':null;
-      if(authenticated!==Boolean(active)||identity!==userId||role!==nextRole)close();
+      if(authenticated!==Boolean(active)||identity!==userId||role!==nextRole){close();shownRuntimeFailures.clear();}
       authenticated=Boolean(active);identity=active?userId:null;role=nextRole;updateControls();
     },
     setServers(list){servers=new Map((Array.isArray(list)?list:[]).map(server=>[server.id,server]));statusKnown=true;if(selected&&!servers.has(selected))close();updateControls();},

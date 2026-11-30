@@ -124,7 +124,7 @@ if(require.main===module)(async()=>{
  });
  await test('real progress values and phase messages update without retaining an invented percentage',async()=>{
   const e=environment();e.data.status='preparing';e.data.progress={message:'正在获取组件',percent:0};await e.login();
-  assert.equal(e.$('gateway-progress').value,0);assert.equal(e.$('gateway-progress-label').textContent,'正在获取组件');
+  assert.equal(e.$('gateway-progress').value,0);assert.equal(e.$('gateway-progress-label').textContent,'0%（当前步骤） · 正在获取组件');
   e.data.progress={message:'正在创建独立实例和存档副本'};await e.advance(3000);
   assert.equal(e.$('gateway-progress-label').textContent,e.data.progress.message);assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);
   e.data.status='prepared';e.data.progress={message:'HISTORICAL_PROGRESS',percent:100};await e.advance(3000);
@@ -136,6 +136,49 @@ if(require.main===module)(async()=>{
   assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,/等待/);
   e.data.status='failed';e.route=()=>structuredClone(e.data);await e.advance(3000);
   assert.equal(e.$('gateway-progress-section').hidden,true);assert.equal(e.$('gateway-progress-label').textContent,'');
+ });
+ await test('measured phase progress displays the current step actual percentage and exact counters',async()=>{
+  const e=environment();e.data.status='preparing';e.data.progress={stage:'components',message:'正在下载并校验桥接组件',percent:37.125,completed:297,total:800,unit:'bytes'};await e.login();
+  assert.equal(e.$('gateway-progress').value,37.125);assert.equal(e.$('gateway-progress-label').textContent,'组件下载与校验 · 37.13%（当前步骤） · 297 / 800 字节 · 正在下载并校验桥接组件');
+  e.data.progress={stage:'copying',message:'正在复制存档文件',percent:50,completed:3,total:6,unit:'items'};await e.advance(3000);
+  assert.equal(e.$('gateway-progress').value,50);assert.match(e.$('gateway-progress-label').textContent,/创建组件和存档副本 · 50%（当前步骤） · 3 \/ 6 项 · 正在复制存档文件/);
+ });
+ await test('a new measurable phase resets its own percentage without implying overall completion',async()=>{
+  const e=environment();e.data.status='preparing';e.data.progress={stage:'components',message:'所有组件校验完成',percent:100,completed:2,total:2,unit:'items'};await e.login();
+  assert.match(e.$('gateway-progress-label').textContent,/组件下载与校验 · 100%（当前步骤）/);
+  e.data.progress={stage:'copying',message:'正在枚举副本文件',percent:null};await e.advance(3000);
+  assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);assert.match(e.$('gateway-progress-label').textContent,/创建组件和存档副本 · 正在枚举/);assert.doesNotMatch(e.$('gateway-progress-label').textContent,/%/);
+  e.data.progress={stage:'copying',message:'开始复制',percent:0,completed:0,total:8,unit:'files'};await e.advance(3000);
+  assert.equal(e.$('gateway-progress').value,0);assert.match(e.$('gateway-progress-label').textContent,/0%（当前步骤） · 0 \/ 8 个文件/);
+ });
+ await test('malformed progress counters never become arbitrary text or reveal private data',async()=>{
+  const e=environment();e.data.status='preparing';e.data.progress={stage:'C:\\PRIVATE\\stage',message:'token=HIDDEN',percent:NaN,completed:9,total:2,unit:'PASSWORD_VALUE'};await e.login();
+  assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);assert.match(e.$('gateway-progress-label').textContent,/正在准备/);assert.doesNotMatch(e.$('gateway-progress-label').textContent,/PRIVATE|HIDDEN|PASSWORD_VALUE|9 \/ 2/);
+ });
+ await test('a newly observed lobby failure raises one three second error banner and updates status',async()=>{
+  const e=environment();e.data.status='starting';await e.login();assert.equal(e.$('notice-banner').hidden,true);
+  e.data.status='failed';e.data.failure={id:'a'.repeat(32),kind:'lobby',message:'大厅进程启动后退出，请查看日志。'};await e.advance(3000);
+  assert.equal(e.$('gateway-status').textContent,'大厅启动未完成');assert.equal(e.$('notice-title').textContent,'大厅启动失败');assert.equal(e.$('notice-banner').dataset.kind,'error');assert.match(e.$('notice-text').textContent,/大厅进程启动后退出/);
+  await e.advance(3000);assert.equal(e.$('notice-banner').hidden,true);await e.advance(6000);assert.equal(e.$('notice-banner').hidden,true);
+ });
+ await test('historical startup failures never replay when opening a dialog or changing login scope',async()=>{
+  const e=environment();Object.assign(e.data,{status:'failed',failure:{id:'b'.repeat(32),kind:'lobby',message:'HISTORICAL_FAILURE'}});await e.login();assert.equal(e.$('notice-banner').hidden,true);
+  e.panel.close();await e.open();assert.equal(e.$('notice-banner').hidden,true);
+  e.panel.setAuthenticated(false,null);await e.login();assert.equal(e.$('notice-banner').hidden,true);
+ });
+ await test('each later startup attempt has its own failure warning while an old event cannot reappear',async()=>{
+  const e=environment();await e.login();e.data.status='failed';e.data.failure={id:'c'.repeat(32),kind:'proxy',message:'代理启动失败'};await e.advance(3000);assert.match(e.$('notice-text').textContent,/代理启动失败/);
+  await e.advance(3000);e.data.status='starting';e.data.failure=null;await e.advance(3000);
+  e.data.status='failed';e.data.failure={id:'d'.repeat(32),kind:'lobby',message:'第二次大厅启动失败'};await e.advance(3000);assert.match(e.$('notice-text').textContent,/第二次大厅启动失败/);
+  await e.advance(3000);e.data.failure={id:'c'.repeat(32),kind:'proxy',message:'旧代理失败'};await e.advance(3000);assert.equal(e.$('notice-banner').hidden,true);
+ });
+ await test('runtime failure warnings reject unknown IDs and sanitize private reasons',async()=>{
+  const e=environment();await e.login();e.data.status='failed';e.data.failure={id:'INVALID',kind:'lobby',message:'ignored'};await e.advance(3000);assert.equal(e.$('notice-banner').hidden,true);
+  e.data.failure={id:'e'.repeat(32),kind:'lobby',message:'C:\\PRIVATE\\lobby token=HIDDEN'};await e.advance(3000);assert.equal(e.$('notice-banner').dataset.kind,'error');assert.match(e.$('notice-text').textContent,/大厅启动失败.*查看服务器日志/);assert.doesNotMatch(e.$('notice-text').textContent,/PRIVATE|HIDDEN/);
+ });
+ await test('a stale failure response cannot emit a warning after the dialog closes',async()=>{
+  const e=environment();await e.login();const pending=deferred();e.route=()=>pending.promise;const task=e.panel.refresh();e.panel.close();
+  pending.resolve({...structuredClone(e.data),status:'failed',failure:{id:'f'.repeat(32),kind:'lobby',message:'STALE_FAILURE'}});await task;assert.equal(e.$('notice-banner').hidden,true);
  });
  await test('enable disable and backup removal display progress while their foreground request is pending',async()=>{
   for(const action of ['enable','disable','remove']){
@@ -170,15 +213,34 @@ if(require.main===module)(async()=>{
  await test('checking an already prepared gateway reports preserved copies without inventing a new preparation',async()=>{const e=environment();e.data.status='prepared';e.data.can_prepare=false;e.data.can_enable=true;await e.login();e.data.reason='适配检查通过，已准备的入口副本已保留。';await e.click('check');assert.equal(e.$('notice-text').textContent,e.data.reason);assert.equal(e.$('notice-banner').dataset.kind,'success');assert.equal(e.posts().length,1);assert.equal(e.$('gateway-prepare').disabled,true);});
  await test('failed or blocked check results display the specific reason as an error',async()=>{for(const status of ['blocked','failed']){const e=environment();await e.login();e.route=(url,body)=>{if(body){Object.assign(e.data,{status,can_prepare:false,reason:'此版本的桥接组件尚不可用。'});return{message:'queued'};}return structuredClone(e.data);};await e.click('check');assert.match(e.$('notice-text').textContent,/适配检查未通过.*此版本的桥接组件尚不可用/);assert.equal(e.$('notice-banner').dataset.kind,'error');assert.equal(e.$('gateway-status').dataset.state,status);assert.equal(e.$('gateway-reason').dataset.state,status);assert.equal(e.panel.isBusy(),false);}});
  await test('a preparation submission is informative and never claims success before the background job finishes',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'准备成功'};}return structuredClone(e.data);};await e.click('prepare');assert.equal(e.$('notice-banner').dataset.kind,'info');assert.match(e.$('notice-text').textContent,/任务已提交/);assert.doesNotMatch(e.$('notice-text').textContent,/准备成功/);assert.equal(e.panel.isBusy(),true);assert.equal(e.$('gateway-prepare').textContent,'正在准备…');});
- await test('background preparation failure reports the current task once and keeps status and reason marked red',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');Object.assign(e.data,{status:'failed',reason:'入口适配标识无效，无法建立副本。'});await e.advance(3000);assert.equal(e.$('notice-text').textContent,'准备失败：'+e.data.reason);assert.equal(e.$('notice-banner').dataset.kind,'error');assert.equal(e.$('gateway-status').dataset.state,'failed');assert.equal(e.$('gateway-reason').dataset.state,'failed');assert.equal(e.$('gateway-reason').textContent,e.data.reason);assert.equal(e.panel.isBusy(),false);await e.advance(6000);assert.equal(e.$('notice-banner').hidden,true);e.panel.close();await e.open();assert.equal(e.$('notice-banner').hidden,true);});
+ await test('background preparation failure reports the current task once and keeps status and reason marked red',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');Object.assign(e.data,{status:'failed',reason:'入口适配标识无效，无法建立副本。'});await e.advance(3000);assert.equal(e.$('notice-text').textContent,'准备失败：'+e.data.reason+'请联系管理员。');assert.equal(e.$('notice-banner').dataset.kind,'error');assert.equal(e.$('gateway-status').dataset.state,'failed');assert.equal(e.$('gateway-reason').dataset.state,'failed');assert.equal(e.$('gateway-reason').textContent,e.data.reason);assert.equal(e.panel.isBusy(),false);await e.advance(6000);assert.equal(e.$('notice-banner').hidden,true);e.panel.close();await e.open();assert.equal(e.$('notice-banner').hidden,true);});
  await test('completed preparation reports actual prepared state and retains the client verification caveat',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'prepared',can_enable:true});return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');assert.equal(e.$('notice-banner').dataset.kind,'success');assert.match(e.$('notice-text').textContent,/已准备.*还需实际客户端登录及选档验收/);assert.equal(e.$('gateway-validation').hidden,false);assert.equal(e.panel.isBusy(),false);await e.advance(6000);assert.equal(e.$('notice-banner').hidden,true);});
  await test('a queued task blocks duplicate actions before its first preparing snapshot arrives',async()=>{const e=environment();await e.login();await e.click('prepare');assert.equal(e.panel.isBusy(),true);assert.equal(e.$('gateway-check').disabled,true);await e.click('prepare');await e.click('check');assert.equal(e.posts().length,1);e.data.status='preparing';await e.advance(3000);assert.equal(e.panel.isBusy(),true);e.data.status='prepared';await e.advance(3000);assert.equal(e.panel.isBusy(),false);});
  await test('historical failure snapshots show their reason without replaying an operation banner',async()=>{const e=environment();e.data.status='failed';e.data.reason='上次准备因版本不兼容而失败。';await e.login();assert.equal(e.$('notice-banner').hidden,true);assert.equal(e.$('gateway-reason').textContent,e.data.reason);assert.equal(e.$('gateway-status').dataset.state,'failed');assert.equal(e.$('gateway-reason').dataset.state,'failed');e.panel.close();await e.open();assert.equal(e.$('notice-banner').hidden,true);});
  await test('closing or logging out during background preparation drops task notifications',async()=>{for(const logout of [false,true]){const e=environment();await e.login();e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');await e.advance(3000);if(logout)e.panel.setAuthenticated(false,null);else e.panel.close();e.data.status='failed';e.data.reason='OLD_FAILURE';await e.advance(6000);if(logout)await e.login();else await e.open();assert.equal(e.$('notice-banner').hidden,true);assert.equal(e.$('gateway-reason').textContent,'OLD_FAILURE');}});
- await test('temporary state read failures retain current task tracking until the result can be read',async()=>{const e=environment();await e.login();let failRead=false;e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'queued'};}if(failRead)throw new Error('temporary read error');return structuredClone(e.data);};await e.click('prepare');failRead=true;await e.advance(3000);assert.equal(e.panel.isBusy(),true);failRead=false;Object.assign(e.data,{status:'failed',reason:'已验证的组件下载校验失败。'});await e.advance(3000);assert.equal(e.$('notice-text').textContent,'准备失败：'+e.data.reason);assert.equal(e.panel.isBusy(),false);});
- await test('task failure banners do not disclose unsafe private paths or secrets',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'failed',reason:'C:\\PRIVATE\\component.jar token=HIDDEN'});return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');assert.equal(e.$('notice-banner').dataset.kind,'error');assert.doesNotMatch(e.$('notice-text').textContent,/PRIVATE|HIDDEN|component.jar/);assert.match(e.$('notice-text').textContent,/准备失败.*联系主机管理员/);});
- await test('failure messages already carrying a backend prefix are not prefixed twice',async()=>{for(const action of ['check','prepare']){const e=environment();await e.login();const reason=action==='check'?'适配检查失败：加载器版本无法核实。':'准备失败：组件哈希校验未通过。';e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'failed',reason});return{message:'queued'};}return structuredClone(e.data);};await e.click(action);assert.equal(e.$('notice-text').textContent,reason);assert.equal(e.$('notice-banner').dataset.kind,'error');}});
+ await test('temporary state read failures retain current task tracking until the result can be read',async()=>{const e=environment();await e.login();let failRead=false;e.route=(url,body)=>{if(body){e.data.status='preparing';return{message:'queued'};}if(failRead)throw new Error('temporary read error');return structuredClone(e.data);};await e.click('prepare');failRead=true;await e.advance(3000);assert.equal(e.panel.isBusy(),true);failRead=false;Object.assign(e.data,{status:'failed',reason:'已验证的组件下载校验失败。'});await e.advance(3000);assert.equal(e.$('notice-text').textContent,'准备失败：'+e.data.reason+'请联系管理员。');assert.equal(e.panel.isBusy(),false);});
+ await test('task failure banners do not disclose unsafe private paths or secrets',async()=>{const e=environment();await e.login();e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'failed',reason:'C:\\PRIVATE\\component.jar token=HIDDEN'});return{message:'queued'};}return structuredClone(e.data);};await e.click('prepare');assert.equal(e.$('notice-banner').dataset.kind,'error');assert.doesNotMatch(e.$('notice-text').textContent,/PRIVATE|HIDDEN|component.jar/);assert.match(e.$('notice-text').textContent,/准备失败.*请联系管理员/);});
+ await test('failure messages already carrying a backend prefix are not prefixed twice',async()=>{for(const action of ['check','prepare']){const e=environment();await e.login();const reason=action==='check'?'适配检查失败：加载器版本无法核实。':'准备失败：组件哈希校验未通过。';e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'failed',reason});return{message:'queued'};}return structuredClone(e.data);};await e.click(action);assert.equal(e.$('notice-text').textContent,reason+'请联系管理员。');assert.equal(e.$('notice-banner').dataset.kind,'error');}});
  await test('red failure styles apply only to failed and blocked states',async()=>{const css=fs.readFileSync(path.join(__dirname,'..','..','panel','gateways.css'),'utf8');for(const id of ['gateway-status','gateway-reason'])for(const state of ['failed','blocked'])assert(css.includes('#'+id+'[data-state="'+state+'"]'));const e=environment();e.data.status='failed';await e.login();e.data.status='prepared';await e.panel.refresh();assert.equal(e.$('gateway-status').dataset.state,'prepared');assert.equal(e.$('gateway-reason').dataset.state,'prepared');e.panel.close();assert.equal(e.$('gateway-reason').dataset.state,'');});
  await test('independent accessible assets load before the main application',async()=>{const html=fs.readFileSync(path.join(__dirname,'..','..','panel','index.html'),'utf8');assert(html.indexOf('/gateways.js')<html.indexOf('/app.js'));assert.match(html,/id="gateway-dialog" aria-labelledby="gateway-title"/);assert.match(html,/原服务端和原存档保留/);assert.match(fs.readFileSync(path.join(__dirname,'..','..','panel','gateways.css'),'utf8'),/max-height:calc\(100dvh - 32px\)/);});
+ await test('lobby proxy and backend warning banners preserve the failure reason and ask the administrator once',async()=>{
+  for(const [index,kind] of ['lobby','proxy','backend'].entries()){
+   const e=environment();await e.login();e.data.status='failed';e.data.failure={id:String(index+5).repeat(32),kind,message:'具体处理步骤失败。'};await e.advance(3000);
+   assert.equal(e.$('notice-text').textContent,'测试整合包：具体处理步骤失败。请联系管理员。');
+   e.data.failure={id:String(index+5).repeat(31)+'a',kind,message:'原因为组件校验失败。请联系管理员。'};await e.advance(3000);
+   assert.equal(e.$('notice-text').textContent,'测试整合包：原因为组件校验失败。请联系管理员。');assert.equal((e.$('notice-text').textContent.match(/请联系管理员/g)||[]).length,1);
+  }
+ });
+ await test('check preparation and submission failures include contact guidance while retaining the concrete reason',async()=>{
+  for(const action of ['check','prepare']){
+   const e=environment();await e.login();e.route=(url,body)=>{if(body){e.data.status='failed';e.data.reason='下载组件的校验值不匹配。';return{};}return structuredClone(e.data);};await e.click(action);
+   assert.match(e.$('notice-text').textContent,/下载组件的校验值不匹配。请联系管理员。$/);
+  }
+  const e=environment();await e.login();e.route=(url,body)=>{if(body)throw new Error('组件签名校验失败。');return structuredClone(e.data);};await e.click('prepare');assert.equal(e.$('notice-text').textContent,'组件签名校验失败。请联系管理员。');
+ });
+ await test('retryable reads and uncertain submission timeouts do not claim an established failure or add contact guidance',async()=>{
+  const e=environment();await e.login();e.route=()=>{throw new Error('temporary network issue');};await e.panel.refresh();assert.equal(e.$('notice-text').textContent,'temporary network issue');
+  const timeout=environment();await timeout.login();timeout.route=(url,body)=>{if(body){const error=new Error('timeout');error.timeout=true;throw error;}return structuredClone(timeout.data);};await timeout.click('prepare');assert.match(timeout.$('notice-text').textContent,/结果暂时未知/);assert.doesNotMatch(timeout.$('notice-text').textContent,/请联系管理员/);
+ });
  console.log(`${passed} gateway UI behavior tests passed; mocked API only, no real game operations`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

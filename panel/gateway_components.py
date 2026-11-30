@@ -17,10 +17,13 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from gateway_progress import ProgressReporter
+from gateway_legacy_support import MIXIN, missing_mixin_artifact
+
 USER_AGENT = 'MC_Server-Gateway/1.0 (https://github.com/Eddy-ZM/MC_Server)'
 CLIENT_ROOT = Path(r'D:\MinecraftClientDownloads')
 DEFAULT_CACHE = Path(r'D:\MinecraftGatewayCache')
-OFFICIAL_HOSTS = frozenset({'fill-data.papermc.io','cdn.modrinth.com','github.com','release-assets.githubusercontent.com'})
+OFFICIAL_HOSTS = frozenset({'fill-data.papermc.io','cdn.modrinth.com','github.com','release-assets.githubusercontent.com','repo.spongepowered.org'})
 MAX_ARTIFACT = 128*1024**2
 _LOCK = threading.RLock()
 
@@ -174,7 +177,7 @@ LEGACY={mc:_artifact('backend_bridge','bungeeforge-'+mc+'.jar','https://github.c
         for mc,digest in [('1.7.10','635d04c43d279f5a648e1ae0b12abd7a2c30e7e9f4279b24a02d847ad5c25463'),('1.12.2','54ececa6c5971950b0a84823ed8f2047eccbaeab88cb181d3ceeb486408435b5')]}
 FABRIC=_artifact('backend_bridge','FabricProxy-Lite-2.3.0.jar','https://cdn.modrinth.com/data/8dI2tmqs/versions/v2.3.0/FabricProxy-Lite-2.3.0.jar','d1b8026b8b9da6e70ef15f2e6e409e0d0b1ced6a78af4a77523cabfb56663341')
 CROSSSTITCH=_artifact('backend_support','crossstitch-0.1.5.jar','https://cdn.modrinth.com/data/YkOyn1Pn/versions/0.1.5/crossstitch-0.1.5.jar','c26c37ccab2045ac595e51b9ad9186893a3f2b3be734ffd41c8dceed3a9ac181')
-_PINNED={item['sha256']:item for item in [PROXY,PCF,AMBASSADOR,*NEO.values(),*LEGACY.values(),FABRIC,CROSSSTITCH]}
+_PINNED={item['sha256']:item for item in [PROXY,PCF,AMBASSADOR,*NEO.values(),*LEGACY.values(),*MIXIN.values(),FABRIC,CROSSSTITCH]}
 
 
 def plan_components(entry, client_manifest=None, cache=None):
@@ -194,6 +197,8 @@ def plan_components(entry, client_manifest=None, cache=None):
         elif loader=='forge' and mc in LEGACY:
             plan.update(adapter_id='forge-legacy-'+mc,forwarding='legacy',backend_config='legacy-loopback')
             bridge=[LEGACY[mc]]
+            support=missing_mixin_artifact(entry,facts)
+            if support:bridge.append(support)
             plan['requirements'].append('旧版转发无MAC密钥校验，后台必须仅绑定127.0.0.1并由正版代理独占连接')
         elif loader=='fabric' and mc=='1.19.2':
             plan.update(adapter_id='fabric-modern-1.19.2',forwarding='modern',backend_config='fabric-toml')
@@ -235,7 +240,7 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request,fp,code,msg,headers,newurl)
 
 
-def fetch_component(artifact, cache):
+def fetch_component(artifact, cache, *, progress=None, component_label=''):
     pinned=_PINNED.get(artifact.get('sha256'))
     if pinned is None or any(artifact.get(key)!=pinned[key] for key in ('url','filename','role')):
         raise ComponentError('组件不在固定校验清单中')
@@ -248,40 +253,62 @@ def fetch_component(artifact, cache):
         _plain(path,directory=False)
         if not 0<path.stat().st_size<=MAX_ARTIFACT:return False
         with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()==pinned['sha256']
+    reporter=ProgressReporter(progress)
+    label=component_label or '入口组件'
     with _LOCK:
-        if not valid():
+        reporter.emit('component_validation','正在校验'+label,force=True)
+        cached=valid()
+        if not cached:
             if shutil.disk_usage(cache).free<MAX_ARTIFACT*2:raise ComponentError('组件缓存磁盘空间不足')
             temporary=cache/(pinned['filename']+'.'+os.urandom(8).hex()+'.tmp')
             try:
                 request=urllib.request.Request(pinned['url'],headers={'User-Agent':USER_AGENT})
                 with urllib.request.build_opener(_Redirects()).open(request,timeout=60) as response,temporary.open('xb') as output:
                     checked_url(response.geturl());digest=hashlib.sha256();size=0
+                    headers=getattr(response,'headers',None)
+                    try:total=int(headers.get('Content-Length')) if headers is not None else None
+                    except (TypeError,ValueError):total=None
+                    if total is not None and not 0<total<=MAX_ARTIFACT:total=None
+                    reporter.emit('downloading','正在下载'+label,completed=0,total=total,unit='bytes',force=True)
                     while chunk:=response.read(1024**2):
                         size+=len(chunk)
                         if size>MAX_ARTIFACT:raise ComponentError('组件超过下载大小上限')
                         digest.update(chunk);output.write(chunk)
+                        if total is not None and size>total:total=None
+                        if total is None or size<total:
+                            reporter.emit('downloading','正在下载'+label,completed=size,total=total,unit='bytes')
                     output.flush();os.fsync(output.fileno())
+                reporter.emit('component_validation','正在验证'+label+'的完整性',force=True)
                 if digest.hexdigest()!=pinned['sha256']:raise ComponentError('组件完整性校验失败')
                 with zipfile.ZipFile(temporary) as archive:
                     if 'META-INF/MANIFEST.MF' not in archive.namelist():raise ComponentError('组件不是有效JAR')
                 temporary.replace(path)
             finally:temporary.unlink(missing_ok=True)
+        size=path.stat().st_size
+        reporter.emit('components',('已验证缓存中的' if cached else '已下载并验证')+label,
+                      completed=size,total=size,unit='bytes',force=True,finished=True)
         return dict(pinned,path=str(path))
 
 
-def provision(plan, cache=DEFAULT_CACHE, notify=None):
+def provision(plan, cache=DEFAULT_CACHE, notify=None, *, progress=None):
     if plan.get('status')!='candidate':raise ComponentError('该服务器尚不能准备入口组件')
     notify=notify or (lambda text:None)
     artifacts=[]
-    for item in plan['artifacts']:
-        notify('校验入口组件 '+item['filename']);artifacts.append(fetch_component(item,cache))
+    reporter=ProgressReporter(progress)
+    count=len(plan['artifacts'])+1
+    for index,item in enumerate(plan['artifacts'],1):
+        notify('校验入口组件 '+item['filename'])
+        label='组件 '+str(index)+'/'+str(count)+'（'+item['filename']+'）'
+        artifacts.append(fetch_component(item,cache,progress=progress,component_label=label))
     selector=Path(__file__).resolve().parent/'gateway-selector.jar'
     selector_manifest=selector.with_suffix('.json')
     if not selector.is_file() or not selector_manifest.is_file():raise ComponentError('存档选择组件尚未构建')
     metadata=json.loads(_text(selector_manifest))
+    reporter.emit('component_validation','正在校验存档选择组件 '+str(count)+'/'+str(count),force=True)
     digest=hashlib.sha256(_plain(selector,directory=False).read_bytes()).hexdigest()
     if metadata.get('sha256')!=digest or metadata.get('protocol')!=1:raise ComponentError('存档选择组件校验失败')
     artifacts.append({'role':'selector','path':str(selector),'filename':'gateway-selector.jar','sha256':digest})
+    reporter.emit('components','全部入口组件已完成校验',completed=count,total=count,unit='items',force=True,finished=True)
     return dict(plan,artifacts=artifacts,status='provisioned')
 
 

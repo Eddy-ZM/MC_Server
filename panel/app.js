@@ -18,6 +18,36 @@ let selectedLog = null, logVersion = 0;
 const cards = new Map();
 const observedShutdowns = new Set();
 const shownShutdownCompletions = new Set();
+const observedGatewayFailures = new Map(), shownGatewayFailures = new Set(), pendingGatewayLaunches = new Map();
+let gatewayLaunchSequence = 0;
+function startupFailureMessage(text) {
+  if (text.includes('请联系管理员')) return text;
+  return text + (/[。！？.!?]$/.test(text) ? '' : '。') + '请联系管理员。';
+}
+function gatewayFailure(value) {
+  if (!value || typeof value !== 'object' || !/^[a-f0-9]{32}$/.test(value.id || '') ||
+      !['lobby','proxy','backend'].includes(value.kind)) return null;
+  let text = typeof value.message === 'string' ? value.message.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 700) : '';
+  if (/(?:[a-zA-Z]:[\\/]|\\\\|(?:secret|password|api[_-]?key|token)\s*[:=])/i.test(text)) text = '';
+  return {id:value.id, kind:value.kind, message:text || (value.kind === 'lobby' ? '大厅启动失败，请查看服务器日志。' : '存档入口启动失败，请查看服务器日志。')};
+}
+function observeGatewayFailure(server) {
+  const failure = gatewayFailure(server.gateway_failure), previous = observedGatewayFailures.get(server.id);
+  const key = failure ? 'gateway-failure:' + server.id + ':' + failure.id : null;
+  if (!observedGatewayFailures.has(server.id)) {
+    if (key) shownGatewayFailures.add(key);
+  } else if (failure && previous !== failure.id && !shownGatewayFailures.has(key)) {
+    shownGatewayFailures.add(key); pendingGatewayLaunches.delete(server.id);
+    message(startupFailureMessage(server.name + '：' + failure.message), 0, {kind:'error', key, title:failure.kind === 'lobby' ? '大厅启动失败' : '服务器启动失败'});
+  }
+  observedGatewayFailures.set(server.id, failure ? failure.id : null);
+  const launch = pendingGatewayLaunches.get(server.id);
+  if (launch && !failure && (server.state === 'failed' || /启动未完成|启动失败/.test(server.label || ''))) {
+    pendingGatewayLaunches.delete(server.id);
+    message(startupFailureMessage(server.name + '：服务器启动失败，请查看服务器日志。'), 0,
+      {kind:'error', key:'gateway-failure:' + server.id + ':launch-' + launch, title:'服务器启动失败'});
+  } else if (server.state === 'running') pendingGatewayLaunches.delete(server.id);
+}
 function clearShutdownToast() {
   window.PanelNotice.clear();
 }
@@ -141,6 +171,7 @@ function loggedIn(active, user, canImport) {
   const scopeChanged = authenticated !== active || Boolean(active && user && currentUser && user.id !== currentUser.id);
   if (scopeChanged) {
     window.PanelNotice.clearScope(); observedShutdowns.clear(); shownShutdownCompletions.clear();
+    observedGatewayFailures.clear(); shownGatewayFailures.clear(); pendingGatewayLaunches.clear();
   }
   const previousAdmin = currentUser && currentUser.role === 'admin';
   const previousId = currentUser && currentUser.id;
@@ -173,6 +204,7 @@ function loggedIn(active, user, canImport) {
     $('cards').replaceChildren(); cards.clear(); $('status-updated').textContent = '';
     observedShutdowns.clear();
     shownShutdownCompletions.clear();
+    observedGatewayFailures.clear(); shownGatewayFailures.clear(); pendingGatewayLaunches.clear();
   }
   if (window.ImportPanel) {
     window.ImportPanel.setCsrf(csrf);
@@ -503,6 +535,7 @@ function renderServers(servers) {
       actions.append(start, logs, stop, download, remove, worlds, gateway); card.append(title, status, port, shutdownInfo, actions); $('cards').append(card);
     }
     entry.server = server;
+    observeGatewayFailure(server);
     const plan = server.shutdown, planKey = plan ? server.id + ':' + plan.deadline : '';
     if (plan && ['scheduled','stopping'].includes(plan.status)) observedShutdowns.add(planKey);
     const terminalKey = planKey + ':' + (plan && plan.status);
@@ -518,7 +551,7 @@ function renderServers(servers) {
     renderDownload(entry.download, server.client, server.id, false);
   }
   for (const [id, entry] of cards) {
-    if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); }
+    if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); observedGatewayFailures.delete(id); pendingGatewayLaunches.delete(id); }
   }
   if (window.WorldPanel) window.WorldPanel.setServers(servers);
   if (window.GatewayPanel) window.GatewayPanel.setServers(servers);
@@ -620,14 +653,17 @@ async function startServer(id) {
   if (!window.confirm('确定启动“' + server.name + '”吗？\n\n启动整合包需要几分钟，请不要重复点击。')) return;
   launchBusy = true; updateButtons();
   const version = authVersion;
+  const launch = ++gatewayLaunchSequence;
+  pendingGatewayLaunches.set(id, launch);
   try {
-    const result = await request('/api/start', {id});
+    const result = await request('/api/start', {id}, 120000);
     if (version !== authVersion) return;
     message(result.message, 5000); selectLogs(id);
   } catch (error) {
     if (version !== authVersion) return;
     if (error.status === 401) loggedIn(false);
-    message(error.timeout ? '启动请求已超时，结果暂时未知。页面会继续核实状态，请勿盲目重复点击。' : error.message);
+    if (!error.timeout) pendingGatewayLaunches.delete(id);
+    message(error.timeout ? '启动请求已超时，结果暂时未知。页面会继续核实状态，请勿盲目重复点击。' : error.status === 401 ? error.message : startupFailureMessage(error.message), 0, {kind:'error'});
   } finally {
     launchBusy = false; updateButtons();
     if (version === authVersion) await refreshStatus(true);

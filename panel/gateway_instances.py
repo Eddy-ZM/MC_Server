@@ -21,6 +21,7 @@ import zipfile
 
 from pack_analysis import _archive_path
 from world_store import WorldStore, _decode, _logical, _property, _unescape
+from gateway_progress import ProgressReporter, CopyProgress
 
 GROUP_ROOT = Path(r'D:\MinecraftServer\.panel-gateways')
 MAX_ENTRIES = 500000
@@ -178,8 +179,9 @@ def _scan_tree(root, *, skip=None):
     return {'files':records,'directories':sorted(directories),'bytes':total}
 
 
-def _copy_tree(source,target,*,skip=None):
+def _copy_tree(source,target,*,skip=None,progress=None,step='正在复制运行文件'):
     before=_scan_tree(source,skip=skip)
+    if progress is not None:progress.begin(step)
     target=_plain(target)
     target.mkdir(parents=True,exist_ok=False)
     for name in before['directories']:(target/_relative(name)).mkdir(parents=True,exist_ok=True)
@@ -192,13 +194,17 @@ def _copy_tree(source,target,*,skip=None):
         dest=target/_relative(item['path']);dest.parent.mkdir(parents=True,exist_ok=True)
         digest=hashlib.sha256()
         with src.open('rb') as reader,dest.open('xb') as writer:
-            while chunk:=reader.read(1024**2):writer.write(chunk);digest.update(chunk)
+            while chunk:=reader.read(1024**2):
+                writer.write(chunk);digest.update(chunk)
+                if progress is not None:progress.advance(len(chunk))
         value=digest.hexdigest()
         if _digest(dest)!=value or _digest(src)!=value:
             raise InstanceError('入口实例复制校验失败，原项目未修改')
         checks[item['path']]=value
+        if progress is not None:progress.file_verified()
     if _scan_tree(source,skip=skip)!=before:
         raise InstanceError('原项目在复制期间发生变化，已取消准备')
+    if progress is not None:progress.tree_verified()
     return {'files':checks,'bytes':before['bytes']}
 
 
@@ -376,13 +382,14 @@ def source_matches(manifest,entry):
     except (OSError,ValueError,KeyError,TypeError):return False
 
 
-def _make_instance(base,cwd,final_cwd,instance_id,port,launch,source_properties,memory,world_source=None,world_number=None,auth_paths=()):
-    copied=_copy_tree(base,cwd)
+def _make_instance(base,cwd,final_cwd,instance_id,port,launch,source_properties,memory,world_source=None,world_number=None,auth_paths=(),progress=None):
+    label='大厅' if instance_id=='lobby' else '存档 #'+str(world_number)+' '
+    copied=_copy_tree(base,cwd,progress=progress,step='正在复制'+label+'运行文件')
     password=secrets.token_urlsafe(36)
     legacy=launch['minecraft'].startswith(('1.7.','1.8.','1.9.','1.10.','1.11.','1.12.'))
     _write(cwd/'server.properties',_properties(source_properties,_instance_values(port,password,lobby=instance_id=='lobby',legacy=legacy,spectator=not launch['minecraft'].startswith('1.7.'))))
     if instance_id!='lobby':
-        if world_source is not None and world_source.exists():_copy_tree(world_source,cwd/'world')
+        if world_source is not None and world_source.exists():_copy_tree(world_source,cwd/'world',progress=progress,step='正在复制'+label+'世界数据')
         else:(cwd/'world').mkdir()
     integrity={}
     for name,checksum in copied['files'].items():
@@ -397,8 +404,10 @@ def _make_instance(base,cwd,final_cwd,instance_id,port,launch,source_properties,
             'launch_integrity':integrity,'source_world_id':None if instance_id=='lobby' else instance_id,'memory_mb':memory}
 
 
-def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
+def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None,*,progress=None):
     """Copy a stopped pack and its worlds into an all-or-nothing private group."""
+    reporter=ProgressReporter(progress)
+    reporter.emit('scanning','正在扫描并核对源文件，计算实际复制总量',force=True)
     if entry.get('managed') is True:
         raise InstanceError('导入服需要已验证的入口沙箱配置，不能降级为普通 Java 启动')
     key=entry.get('id')
@@ -413,6 +422,8 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
         raise InstanceError('原存档列表已变化，请刷新后重新准备')
     mods,backend_files,disabled=_components(components)
     launch=detect_launch_plan(entry,components.get('facts') or components.get('launch_plan') or {})
+    from gateway_legacy_support import supplement_launch
+    launch=supplement_launch(launch,components.get('backend_mods',[]))
     assigned=_ports(catalog,ports,entry)
     world_folders=[_relative(world['folder']) for world in catalog['worlds']]
     skip=_source_skip(world_folders,disabled)
@@ -429,17 +440,28 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
                   'ports':assigned,'disabled_mods':sorted(disabled)}
     fingerprint=hashlib.sha256(_json(input_record)).hexdigest()
     if target.exists():
+        reporter.emit('validating','正在核对已有入口副本，原有进度保持不变',force=True)
         existing=json.loads(_bytes(target/'gateway-group.json'))
         if existing.get('input_fingerprint')!=fingerprint:
             raise InstanceError('已有入口副本与当前项目不一致，请先备份移除旧入口，不能覆盖存档')
         validate_prepared_group(existing)
         return existing
     target.parent.mkdir(parents=True,exist_ok=True);_plain(target.parent,exists=True,directory=True)
-    templates_total=sum(_scan_tree(source/name)['bytes'] for name in ('map-template','world-template','world-templates') if (source/name).is_dir())
+    template_scans={name:_scan_tree(source/name) for name in ('map-template','world-template','world-templates') if (source/name).is_dir()}
+    templates_total=sum(item['bytes'] for item in template_scans.values())
     component_total=sum(item['path'].stat().st_size for item in mods)
     required=(runtime_scan['bytes']+component_total)*(len(catalog['worlds'])+2)+sum(item['bytes'] for item in world_scans.values())+templates_total
     if shutil.disk_usage(target.parent).free<required+MIN_FREE:
         raise InstanceError('磁盘空间不足，原项目未修改')
+    # Every tree copy has an exact, pre-scanned byte/file budget. Component
+    # installation changes base-runtime before each backend receives its copy.
+    base_sizes={item['path']:item['size'] for item in runtime_scan['files']}
+    for item in mods:base_sizes['mods/'+item['filename']]=item['path'].stat().st_size
+    for name,raw in backend_files.items():base_sizes[name]=len(raw)
+    instance_count=len(catalog['worlds'])+1
+    copy_bytes=runtime_scan['bytes']+sum(base_sizes.values())*instance_count+sum(item['bytes'] for item in world_scans.values())+templates_total
+    copy_files=len(runtime_scan['files'])+len(base_sizes)*instance_count+sum(len(item['files']) for item in world_scans.values())+sum(len(item['files']) for item in template_scans.values())
+    copying=CopyProgress(reporter,copy_bytes,copy_files)
     operation=secrets.token_hex(16);staging=_plain(target.parent/('.gateway-staging-'+key+'-'+operation));staging.mkdir()
     try:
         manifest={'schema':1,'kind':'gateway-group','private':True,'status':'prepared','group_id':key,
@@ -448,9 +470,13 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
                   'instances':{},'disabled_mods':sorted(disabled),'catalog_entry':dict(entry,cwd=str(target),script=str(target/'run.bat'),managed=False)}
         manifest['source_signature']=source_signature
         source_properties=_bytes(source/'server.properties')
-        base=staging/'base-runtime';_copy_tree(source,base,skip=skip)
+        base=staging/'base-runtime';_copy_tree(source,base,skip=skip,progress=copying,step='正在复制基础运行文件')
+        reporter.emit('installing','正在安装并验证固定版本入口组件',force=True)
         _install_backend_components(base,mods,backend_files)
         base_files=_scan_tree(base)
+        if {item['path']:item['size'] for item in base_files['files']}!=base_sizes:
+            raise InstanceError('入口运行文件在准备期间改变，副本未发布')
+        reporter.emit('validating','正在核对基础运行文件和启动组件',force=True)
         manifest['base_integrity']={item['path']:_digest(base/_relative(item['path'])) for item in base_files['files']}
         manifest['source_properties']=base64.b64encode(source_properties).decode('ascii')
         manifest['launch_plan']=launch
@@ -465,12 +491,13 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
             cwd=staging/relative
             original=None if world is None else source/_relative(world['folder'])
             instance=_make_instance(base,cwd,target/relative,instance_id,assigned[instance_id],launch,source_properties,memory,
-                                    world_source=original,world_number=None if world is None else world['number'],auth_paths=backend_files)
+                                    world_source=original,world_number=None if world is None else world['number'],auth_paths=backend_files,progress=copying)
             if world is not None:
                 worlds_meta.append({'number':world['number'],'name':world['name'],'folder':(relative/'world').as_posix()})
             manifest['instances'][instance_id]=instance
         for name in ('map-template','world-template','world-templates'):
-            if (source/name).is_dir():_copy_tree(source/name,staging/name)
+            if name in template_scans:_copy_tree(source/name,staging/name,progress=copying,step='正在复制存档模板')
+        reporter.emit('configuring','正在写入独立实例配置和存档目录',force=True)
         for name in ('usercache.json','usernamecache.json'):
             if (source/name).is_file():_write(staging/name,_bytes(source/name))
         current=next(world for world in worlds_meta if str(world['number'])==catalog['current_id'])
@@ -478,6 +505,7 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
         _write(staging/'.panel-worlds.json',_json({'schema':1,'next_number':catalog['next_number'],'worlds':worlds_meta}))
         _write(staging/'run.bat',b'@echo off\r\necho Use the authenticated gateway manager to start this group.\r\nexit /b 1\r\n')
         _write(staging/'gateway-group.json',_json(manifest))
+        reporter.emit('validating','正在完成源文件与副本一致性检查',force=True)
         if guard is not None and not guard():raise InstanceError('原服务器在准备期间启动，入口副本未发布')
         if read_source_catalog(entry)!=catalog or _scan_tree(source,skip=skip)!=runtime_scan:
             raise InstanceError('原项目在准备期间改变，入口副本未发布')
@@ -487,8 +515,11 @@ def prepare_group(entry,source_snapshot,group_root,components,ports,guard=None):
             if observed!=world_scans[world['id']]:raise InstanceError('原存档在准备期间改变，入口副本未发布')
         if not source_matches(manifest,entry):raise InstanceError('原项目内容在准备期间改变，入口副本未发布')
         if target.exists():raise InstanceError('入口目标已被其他操作创建，未覆盖现有数据')
+        reporter.emit('publishing','正在提交已验证的入口副本',force=True)
         staging.rename(target)
-        return validate_prepared_group(manifest)
+        result=validate_prepared_group(manifest)
+        reporter.emit('complete','入口组件和存档副本已准备完成',completed=1,total=1,unit='items',force=True,finished=True)
+        return result
     except BaseException:
         # Retain this owned staging copy for diagnosis/recovery. Never recursively
         # remove a tree containing possible game data, or touch the original.

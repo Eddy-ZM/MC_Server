@@ -72,17 +72,21 @@ def port_free(port):
         return False
 
 
-def next_port(servers, root, available=port_free):
+def next_port(servers, root, available=None, *, reserved_ports=()):
+    """Fill the lowest free game/RCON pair without renumbering existing servers."""
+    servers = list(servers)
     ports = {int(s['port']) for s in servers}
     for directory in Path(root).iterdir():
         match = re.search(r'_\((\d{4,5})\)$', directory.name)
         if match and directory.is_dir():
             ports.add(int(match[1]))
-    reserved = ports | {p + 20 for p in ports}
-    for candidate in range(max(ports or {25564}) + 1, 65516):
+    reserved = ports | {p + 20 for p in ports} | set(reserved_ports)
+    reserved.update(int(s['rcon_port']) for s in servers if s.get('rcon_port') is not None)
+    available = available or port_free
+    for candidate in range(25565, 65516):
         if candidate not in reserved and candidate + 20 not in reserved and available(candidate) and available(candidate + 20):
             return candidate
-    raise PackError('没有可分配的连续服务器端口')
+    raise PackError('没有可分配的服务器和 RCON 端口')
 
 
 def properties(name, port, password='', testing=False):
@@ -416,7 +420,12 @@ class ImportService:
                 if path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0)&0x400:
                     raise PackError('测试包创建了链接或重定向路径，未发布服务器')
         with self.manager.lock:
-            port = next_port(self.manager.servers.values(), self.server_root)
+            port = next_port(self.manager.servers.values(), self.server_root,
+                             reserved_ports=self._reserved_ports(key))
+            with self.lock:
+                job = self.jobs[key]
+                job['reserved_port'] = port
+                self._save(job)
             name = clean_name(analysis['name'])
             destination = self.server_root/f'{name}_({port})'
             if destination.exists():
@@ -464,6 +473,40 @@ class ImportService:
             with self.lock:
                 self.jobs[key]['result'] = result
             self._note(key, f'已创建服务器，游戏端口 {port}，RCON 端口 {port+20}；可在服务器列表启动。新导入服仅供 Tailscale 访问，要求正版身份验证。', status='ready', stage='ready')
+
+    def _reserved_ports(self, current_key):
+        # The global import pipeline serializes publication. Persisted active
+        # reservations also protect recovery and any other pending publisher;
+        # completed task history must not hold a deleted server's port forever.
+        reserved = set()
+
+        def pair(value):
+            if isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,5}', str(value)):
+                return
+            port = int(value)
+            if 1 <= port <= 65535:
+                reserved.add(port)
+                if port + 20 <= 65535:
+                    reserved.add(port + 20)
+
+        with self.lock:
+            for key, job in self.jobs.items():
+                if key == current_key or not (job.get('status') in ACTIVE or
+                        (job.get('status') == 'queued' and job.get('processing'))):
+                    continue
+                result = job.get('result') if isinstance(job.get('result'), dict) else {}
+                for value in (job.get('reserved_port'), job.get('port'), result.get('port')):
+                    pair(value)
+                rcon = result.get('rcon_port')
+                if type(rcon) is int and 1 <= rcon <= 65535:
+                    reserved.add(rcon)
+        gateway = getattr(self.manager, 'gateway', None)
+        if gateway is not None:
+            with gateway.lock:
+                for group in gateway.groups.values():
+                    for port in group.get('allocated_ports', []):
+                        pair(port)
+        return reserved
 
     def _rcon_password(self):
         # Respect the owner's fleet credential policy without storing it in job JSON.

@@ -58,7 +58,7 @@ function makeEnvironment(login = true, browser = {}, options = {}) {
   vm.runInContext(source, context, {filename: 'app.js'});
   if (login) vm.runInContext('authVersion++; loggedIn(true); void refreshStatus();', context);
   env.context = context; env.$ = id => document.getElementById(id); env.get = expression => vm.runInContext(expression, context);
-  env.fireTimeout = () => { const timer = [...timers.values()].find(item => item.milliseconds === 10000); assert.ok(timer, 'Missing 10-second request timeout'); timer.callback(); };
+  env.fireTimeout = (milliseconds = 10000) => { const timer = [...timers.values()].find(item => item.milliseconds === milliseconds); assert.ok(timer, 'Missing request timeout: '+milliseconds); timer.callback(); };
   return env;
 }
 function hanging(options) {
@@ -659,7 +659,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   });
   await test('start timeout reports unknown result and leaves status refresh operational', async () => {
     const env = makeEnvironment(); await settle(); env.routes.set('/api/start', hanging);
-    const start = env.context.startServer('first'); env.fireTimeout(); await start;
+    const start = env.context.startServer('first'); env.fireTimeout(120000); await start;
     assert.equal(env.get('launchBusy'), false); assert.equal(env.get('statusBusy'), false);
     assert.ok(env.$('notice-text').textContent.includes('结果暂时未知'));
     assert.ok(env.$('notice-text').textContent.includes('请勿盲目重复点击'));
@@ -870,6 +870,60 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.context.window.GatewayPanel={isBusy:()=>false,updateControls(){},setAuthenticated(){},setServers(){updates++;},setStatusUnavailable(){unknown++;}};
     env.routes.set('/api/status',()=>response({error:'fixture connection error'},503));await env.context.refreshStatus();assert.equal(unknown,1);
     env.routes.delete('/api/status');await env.context.refreshStatus();assert.equal(updates,1);
+  });
+  await test('new asynchronous lobby failures show a red warning once after a submitted start',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>{env.servers[0]={...env.server('first',false,'starting'),gateway_enabled:true};return response({message:'正在启动大厅'},202);});
+    await env.context.startServer('first');env.servers[0]={...env.server('first',true,'failed'),label:'大厅启动未完成',gateway_enabled:true,
+      gateway_failure:{id:'a'.repeat(32),kind:'lobby',message:'大厅运行进程异常退出，请查看服务器日志。'}};
+    await env.context.refreshStatus();assert.equal(env.$('notice-title').textContent,'大厅启动失败');assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/First Server.*大厅运行进程异常退出/);
+    const timer=[...env.timers.values()].find(value=>value.milliseconds===3000);assert.ok(timer);timer.callback();assert.equal(env.$('notice-banner').hidden,true);
+    await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+  });
+  await test('an immediate failed startup is caught by the first status following the accepted POST',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>{env.servers[0]={...env.server('first',true,'failed'),gateway_failure:{id:'b'.repeat(32),kind:'lobby',message:'立即启动失败'}};return response({message:'开始启动'},202);});
+    await env.context.startServer('first');assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/立即启动失败/);
+  });
+  await test('a historical startup failure is silent on the initial login snapshot and after relogin',async()=>{
+    const env=makeEnvironment(false);await settle();env.servers[0].gateway_failure={id:'c'.repeat(32),kind:'lobby',message:'HISTORICAL_FAILURE'};
+    env.get("authVersion++;loggedIn(true,{id:'player',username:'Player',role:'user'});");await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+    env.context.loggedIn(false);env.get("authVersion++;loggedIn(true,{id:'player',username:'Player',role:'user'});");await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+  });
+  await test('a second launch can show a new event but cannot replay the previous failure',async()=>{
+    const env=makeEnvironment();await settle();env.servers[0].gateway_failure={id:'d'.repeat(32),kind:'proxy',message:'第一次代理失败'};await env.context.refreshStatus();
+    const timer=[...env.timers.values()].find(value=>value.milliseconds===3000);timer.callback();env.servers[0].gateway_failure=null;await env.context.refreshStatus();
+    env.servers[0].gateway_failure={id:'e'.repeat(32),kind:'backend',message:'新的后端失败'};await env.context.refreshStatus();assert.match(env.$('notice-text').textContent,/新的后端失败/);
+    [...env.timers.values()].find(value=>value.milliseconds===3000).callback();env.servers[0].gateway_failure={id:'d'.repeat(32),kind:'proxy',message:'旧失败'};await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+  });
+  await test('legacy startup failure labels still warn for a pending client launch without failure metadata',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>{env.servers[0]={...env.server('first',true,'failed'),label:'大厅启动未完成'};return response({message:'启动中'},202);});
+    await env.context.startServer('first');assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/启动失败.*查看服务器日志/);
+  });
+  await test('startup rejection responses are errors and never trigger repeated write retries',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>response({error:'大厅端口已被占用'},409));await env.context.startServer('first');
+    assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/端口已被占用/);assert.equal(env.calls.filter(call=>call.url==='/api/start').length,1);
+  });
+  await test('startup warnings cannot expose private paths or credentials from malformed server metadata',async()=>{
+    const env=makeEnvironment();await settle();env.servers[0].gateway_failure={id:'f'.repeat(32),kind:'lobby',message:'C:\\PRIVATE\\lobby password=HIDDEN'};await env.context.refreshStatus();
+    assert.match(env.$('notice-text').textContent,/大厅启动失败.*查看服务器日志/);assert.doesNotMatch(env.$('notice-text').textContent,/PRIVATE|HIDDEN/);
+  });
+  await test('dialog and server card failure messages share a deduplication key',async()=>{
+    const env=makeEnvironment();await settle();env.get("window.PanelNotice.show('dialog warning',{key:'gateway-failure:first:'+'1'.repeat(32),kind:'error'});");
+    const firstTimer=[...env.timers.values()].find(value=>value.milliseconds===3000);env.servers[0].gateway_failure={id:'1'.repeat(32),kind:'lobby',message:'card warning'};await env.context.refreshStatus();
+    assert.equal(env.$('notice-text').textContent,'dialog warning');assert.equal([...env.timers.values()].find(value=>value.milliseconds===3000),firstTimer);
+  });
+  await test('a stale status response containing a startup failure cannot warn in a later login scope',async()=>{
+    const env=makeEnvironment();await settle();const pending=deferred();env.routes.set('/api/status',()=>pending.promise);const task=env.context.refreshStatus();
+    env.context.loggedIn(false);env.get("authVersion++;loggedIn(true,{id:'new-player',username:'NewPlayer',role:'user'});");
+    pending.resolve(response({csrf:'old',user:{id:'player',username:'Player',role:'user'},servers:[{...env.server('first'),gateway_failure:{id:'2'.repeat(32),kind:'lobby',message:'STALE_FAILURE'}}]}));await task;assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.get('currentUser.id'),'new-player');
+  });
+  await test('startup failure banners retain the specific reason and append administrator guidance only once',async()=>{
+    const env=makeEnvironment();await settle();env.servers[0].gateway_failure={id:'3'.repeat(32),kind:'lobby',message:'大厅启动时依赖加载失败。'};await env.context.refreshStatus();
+    assert.equal(env.$('notice-text').textContent,'First Server：大厅启动时依赖加载失败。请联系管理员。');
+    env.servers[0].gateway_failure={id:'4'.repeat(32),kind:'proxy',message:'代理端口占用。请联系管理员。'};await env.context.refreshStatus();assert.equal(env.$('notice-text').textContent,'First Server：代理端口占用。请联系管理员。');assert.equal((env.$('notice-text').textContent.match(/请联系管理员/g)||[]).length,1);
+  });
+  await test('synchronous startup failures include administrator guidance without changing uncertain timeouts',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>response({error:'大厅必需文件缺失。'},500));await env.context.startServer('first');assert.equal(env.$('notice-text').textContent,'大厅必需文件缺失。请联系管理员。');
+    const uncertain=makeEnvironment();await settle();uncertain.routes.set('/api/start',()=>hanging(uncertain.calls.at(-1).options));const task=uncertain.context.startServer('first');uncertain.fireTimeout(120000);await task;assert.match(uncertain.$('notice-text').textContent,/结果暂时未知/);assert.doesNotMatch(uncertain.$('notice-text').textContent,/请联系管理员/);
   });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

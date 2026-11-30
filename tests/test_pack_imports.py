@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 import zipfile
 
 import pack_imports as imports
@@ -78,7 +79,7 @@ class ImportTests(unittest.TestCase):
         (destination/'__import_test_world'/'level.dat').write_bytes(b'test world')
         return {'java': 'unused-host-java', 'java_major': 17, 'arguments': ['-jar', 'server.jar'], 'removed_client_mods': ['mods/client-only.jar']}
 
-    def worker(self, key, *, outcome=None, prepare_error=None, profile_error=None, firewall=True):
+    def worker(self, key, *, outcome=None, prepare_error=None, profile_error=None, firewall=True, port_allocator=None):
         outcome = outcome or {'passed': True, 'timed_out': False, 'log_tail': 'Done (0.2s)! Saved the game'}
         config = {'runtimes': {'java17': str(self.root/'trusted'/'java.exe')}, 'production_firewall_verified': firewall}
         prepare = Mock(side_effect=prepare_error or self.fake_prepare)
@@ -86,7 +87,7 @@ class ImportTests(unittest.TestCase):
              patch.object(imports.isolated_worker, '_read_config', return_value=config), \
              patch.object(imports.isolated_worker, 'run_isolated', return_value=outcome) as run, \
              patch.object(imports.isolated_worker, 'prepare_server_profile', side_effect=profile_error) as profile, \
-             patch.object(imports, 'next_port', return_value=25569):
+             patch.object(imports, 'next_port', port_allocator or Mock(return_value=25569)):
             self.assertTrue(imports._PIPELINE.acquire(blocking=False))
             self.service._pipeline(key)
         return prepare, run, profile
@@ -207,10 +208,14 @@ class ImportTests(unittest.TestCase):
             lock.release()
         self.assertEqual(self.service.jobs[key]['uploaded'], 0)
 
-    def test_next_port_advances_past_registered_and_existing_directories(self):
+    def test_next_port_fills_the_first_gap_before_higher_registered_and_directory_ports(self):
         (self.server_root/'Existing_(25568)').mkdir()
         (self.server_root/'irrelevant_(60000).txt').write_text('not a directory')
-        self.assertEqual(imports.next_port([{'port':25565}], self.server_root, lambda p: True), 25569)
+        existing = [{'port':25565}, {'port':25567}]
+        self.assertEqual(imports.next_port(existing, self.server_root, lambda p: True), 25566)
+        self.assertEqual(existing, [{'port':25565}, {'port':25567}])
+        (self.server_root/'Unregistered_(25566)').mkdir()
+        self.assertEqual(imports.next_port(existing, self.server_root, lambda p: True), 25569)
         empty = self.root/'empty-server-root'
         empty.mkdir()
         self.assertEqual(imports.next_port([], empty, lambda p: True), 25565)
@@ -222,12 +227,79 @@ class ImportTests(unittest.TestCase):
             return port not in {25566, 25587}
         self.assertEqual(imports.next_port([{'port':25565}], self.server_root, available), 25568)
         self.assertIn(25587, checked)
-        # Existing RCON 25585 cannot be assigned as a game port.
-        self.assertEqual(imports.next_port([{'port':25565}, {'port':25584}], self.server_root, lambda p: True), 25586)
+        # A lower hole may be reused even when another server uses a high port.
+        self.assertEqual(imports.next_port([{'port':25565}, {'port':25584}], self.server_root, lambda p: True), 25566)
+        # A game port cannot use another game's +20, nor make its own +20 hit a game.
+        self.assertEqual(imports.next_port([{'port':25545}, {'port':25586}], self.server_root, lambda p: True), 25567)
 
     def test_next_port_exhaustion_reports_error(self):
         with self.assertRaises(PackError):
-            imports.next_port([{'port':65515}], self.server_root, lambda p: True)
+            imports.next_port([{'port':65515}], self.server_root, lambda p: False)
+
+    def test_next_port_reuses_the_first_server_slot_after_it_is_deleted(self):
+        remaining = [{'port':25566}, {'port':25569}]
+        self.assertEqual(imports.next_port(remaining, self.server_root, lambda p: True),25565)
+        # A retained backup outside the server root does not reserve its old slot.
+        backup = self.root/'backups'/'Deleted_(25565)'
+        backup.mkdir(parents=True)
+        (backup/'server.properties').write_text('server-port=25565\nrcon.port=25585\n')
+        self.assertEqual(imports.next_port(remaining, self.server_root, lambda p: True),25565)
+        self.assertEqual(remaining,[{'port':25566},{'port':25569}])
+
+    def test_next_port_reserves_explicit_rcon_and_pending_listener_ports(self):
+        self.assertEqual(imports.next_port([{'port':25600,'rcon_port':25565}],
+            self.server_root,lambda p:True),25566)
+        self.assertEqual(imports.next_port([],self.server_root,lambda p:True,
+            reserved_ports={25565,25586}),25567)
+
+    def test_next_port_uses_the_last_legal_pair_when_lower_slots_are_busy(self):
+        self.assertEqual(imports.next_port([],self.server_root,
+            lambda port:port in {65515,65535}),65515)
+
+    def test_real_import_publication_fills_a_gap_but_honors_active_and_queued_job_reservations(self):
+        active = self.create()
+        self.service.jobs[active].update(status='registering',processing=True,reserved_port=25565)
+        queued = self.create()
+        self.service.jobs[queued].update(status='queued',processing=True,result={'port':25566,'rcon_port':25586})
+        remaining=self.root/'remaining-server';remaining.mkdir()
+        (remaining/'server.properties').write_text('server-port=25569\nrcon.password=fixture-only\n')
+        self.manager.servers['remaining']={'port':25569,'cwd':str(remaining)}
+        key = self.queued()
+        with patch.object(imports,'port_free',return_value=True):
+            self.worker(key,port_allocator=imports.next_port)
+        self.assertEqual(self.service.jobs[key]['status'],'ready')
+        self.assertEqual(self.manager.added[0]['port'],25567)
+        self.assertEqual(self.service.jobs[key]['reserved_port'],25567)
+        self.assertEqual(self.service.jobs[active]['reserved_port'],25565)
+        self.assertEqual(self.manager.servers['remaining']['port'],25569)
+
+    def test_deleted_servers_are_not_reserved_by_successful_or_failed_task_history(self):
+        for status in ('ready','failed','interrupted'):
+            old = self.create()
+            self.service.jobs[old].update(status=status,processing=False,reserved_port=25565,
+                result={'port':25565,'rcon_port':25585})
+        key = self.queued()
+        with patch.object(imports,'port_free',return_value=True):
+            self.worker(key,port_allocator=imports.next_port)
+        self.assertEqual(self.service.jobs[key]['status'],'ready')
+        self.assertEqual(self.manager.added[0]['port'],25565)
+        self.assertEqual(self.service.jobs[key]['result']['rcon_port'],25585)
+
+    def test_import_preserves_prepared_gateway_backend_reservations_until_group_is_removed(self):
+        self.manager.gateway=SimpleNamespace(lock=threading.RLock(),groups={
+            'prepared':{'status':'prepared','enabled':False,'allocated_ports':[25565,25546]}})
+        key=self.queued()
+        with patch.object(imports,'port_free',return_value=True):
+            self.worker(key,port_allocator=imports.next_port)
+        # 25565 is a prepared backend; 25566 is another backend's RCON listener.
+        self.assertEqual(self.service.jobs[key]['status'],'ready')
+        self.assertEqual(self.manager.added[0]['port'],25567)
+        self.manager.gateway.groups.clear()
+        self.manager.servers.clear()
+        next_key=self.queued()
+        with patch.object(imports,'port_free',return_value=True):
+            self.worker(next_key,port_allocator=imports.next_port)
+        self.assertEqual(self.manager.added[-1]['port'],25565)
 
     def test_public_logs_redact_host_paths_named_credentials_and_fleet_password(self):
         old = self.root/'old'
