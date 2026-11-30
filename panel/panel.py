@@ -24,6 +24,8 @@ from lifecycle import descendants, infer_finished
 from users import UserStore
 from player_identity import creator_from_logs
 from log_encoding import decode_log_bytes
+from device_binding import DeviceBindings, DeviceBoundError
+from tailscale_devices import TailscaleDevices, DeviceIdentityUnavailable
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -489,6 +491,8 @@ class Application:
         if self.users:
             # Invalid or missing account data must prevent an insecure fallback.
             self.users.public_list()
+        self.devices = DeviceBindings(config.get('device_bindings_path', BASE/'device-bindings.json')) if self.users and config.get('device_binding_required') else None
+        self.device_resolver = TailscaleDevices() if self.devices else None
         self.downloads = DownloadCatalog()
         self.shutdowns = ShutdownScheduler(manager,manager.state_path.parent/'shutdowns.json')
         self._imports = None
@@ -515,7 +519,7 @@ class Application:
         ip = ipaddress.ip_address(address)
         return ip.is_loopback or ip in self.network
 
-    def get_session(self, cookie):
+    def get_session(self, cookie, address=None):
         from http.cookies import SimpleCookie, CookieError
         try:
             cookies = SimpleCookie(cookie or '')
@@ -532,9 +536,15 @@ class Application:
                     self.sessions.pop(token, None)
                     return None
                 session['user'] = user
+                if session.get('device_key'):
+                    try:
+                        if self.device_resolver.resolve(address)['key'] != session['device_key']:
+                            return None
+                    except DeviceIdentityUnavailable:
+                        return None
             return session
 
-    def login(self, ip, password, username=None):
+    def login(self, ip, password, username=None, device=None, user_agent=''):
         with self.lock:
             now = time.time()
             user = None
@@ -551,10 +561,17 @@ class Application:
             self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
             if len(self.sessions) >= 100:
                 return 503, None, None
+            identity = None
+            if self.devices and user['username'].casefold() not in {'admin','edwardmu'}:
+                identity = self.device_resolver.resolve(ip)
+                identity['browser'] = dict(device or {}, ua=user_agent[:512])
+                self.devices.bind(user, identity)
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             self.sessions[token] = {'csrf': csrf, 'expires': now + 8 * 3600}
             if user:
                 self.sessions[token].update(user_id=user['id'], user=user)
+            if identity:
+                self.sessions[token]['device_key'] = identity['key']
             return 200, token, csrf
 
 
@@ -611,12 +628,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             kind, data = self.app.assets[self.path]
             return self.respond(200, data, kind)
         if self.path == '/api/users':
-            session = self.app.get_session(self.headers.get('Cookie'))
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             admin = bool(session and session.get('user', {}).get('role') == 'admin')
             return self.respond(200, {'users': self.app.users.public_list(admin=admin) if self.app.users else []})
         import_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})', self.path)
         if self.path == '/api/imports' or import_match:
-            if not self.app.get_session(self.headers.get('Cookie')):
+            if not self.app.get_session(self.headers.get('Cookie'), self.client_address[0]):
                 return self.respond(401, {'error': '请先登录'})
             try:
                 if import_match:
@@ -628,14 +645,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(code, result)
         download_match = re.fullmatch(r'/api/downloads/([a-z0-9-]{1,40})', self.path)
         if download_match:
-            if not self.app.get_session(self.headers.get('Cookie')):
+            if not self.app.get_session(self.headers.get('Cookie'), self.client_address[0]):
                 return self.respond(401, {'error': '请先登录'})
             if download_match.group(1) not in self.app.manager.servers:
                 return self.respond(404, {'error': '客户端整合包不存在'})
             return self.app.downloads.serve(self, download_match.group(1), head_only=self.command == 'HEAD')
         log_match = re.fullmatch(r'/api/logs/([a-z0-9-]{1,40})', self.path)
         if self.path == '/api/status' or log_match:
-            session = self.app.get_session(self.headers.get('Cookie'))
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session:
                 return self.respond(401, {'error': '请先登录'})
             if log_match:
@@ -662,7 +679,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         upload_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})/upload', self.path)
         if upload_match:
             # Authenticate before consuming even one byte of an archive upload.
-            session = self.app.get_session(self.headers.get('Cookie'))
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session:
                 return self.respond(401, {'error': '请先登录'})
             if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
@@ -701,14 +718,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(400, {'error': '请求格式不正确'})
         if self.path == '/api/login':
             expected_fields = {'username', 'password'} if self.app.users else {'password'}
-            if (set(payload) != expected_fields or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
+            if (set(payload) not in (expected_fields, expected_fields|{'device'}) or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
                     self.app.users and (not isinstance(payload.get('username'), str) or not re.fullmatch(r'[A-Za-z0-9_]{3,16}', payload['username']))):
                 return self.respond(400, {'error': '请求格式不正确'})
-            code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'))
+            device = payload.get('device', {})
+            if not isinstance(device, dict) or set(device)-{'platform','language','timezone','screen_width','screen_height','color_depth','hardware_concurrency','device_memory','max_touch_points'}:
+                return self.respond(400, {'error': '设备信息格式不正确'})
+            try:
+                code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''))
+            except DeviceBoundError:
+                return self.respond(403, {'code':'device_bound','error':'此设备已绑定其他账号，无法登录；Admin 和 EdwardMu 不受此限制。'})
+            except DeviceIdentityUnavailable as error:
+                return self.respond(403, {'code':'device_unverified','error':str(error)})
+            except (ValueError, OSError):
+                return self.respond(503, {'error':'设备绑定记录暂时无法安全读取或保存，请联系管理员。'})
             if code != 200:
                 return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '用户名或密码不正确'})
             return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict')
-        session = self.app.get_session(self.headers.get('Cookie'))
+        session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
         if not session:
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):

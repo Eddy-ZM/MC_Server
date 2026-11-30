@@ -1,0 +1,218 @@
+"""Device binding tests use synthetic identities and isolated temporary storage."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import device_binding as binding
+
+
+class DeviceBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='mc-device-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root/'private'/'devices.json'
+        self.store = binding.DeviceBindings(self.path)
+        self.user = {'id':'a'*32,'username':'FirstPlayer'}
+        self.other = {'id':'b'*32,'username':'OtherPlayer'}
+        self.device = {'key':'tailscale:stable-device-one',
+                       'tailscale':{'node_id':'stable-device-one','hostname':'test-machine','os':'windows','ip':'100.64.0.1'},
+                       'browser':{'ua':'Synthetic browser','platform':'Win32','language':'zh-CN','timezone':'Europe/London',
+                                  'screen_width':1920,'screen_height':1080,'color_depth':24,'hardware_concurrency':8,
+                                  'device_memory':8,'max_touch_points':0}}
+
+    def records(self):
+        return json.loads(self.path.read_text('utf-8'))['bindings']
+
+    def test_first_bind_uses_stable_key_hash_and_private_whitelist_metadata(self):
+        self.device['browser']['arbitrary_private_field'] = 'not saved'
+        self.device['tailscale']['unexpected'] = 'not saved'
+        self.device['unknown'] = 'not saved'
+        with patch.object(binding.time,'time',return_value=100):
+            self.assertIsNone(self.store.bind(self.user,self.device))
+        key = hashlib.sha256(self.device['key'].encode()).hexdigest()
+        self.assertEqual(list(self.records()),[key])
+        record = self.records()[key]
+        self.assertEqual(record['user_id'],self.user['id'])
+        self.assertEqual(record['username'],'FirstPlayer')
+        self.assertEqual(record['first_seen'],100)
+        self.assertEqual(record['last_seen'],100)
+        self.assertNotIn('not saved',self.path.read_text('utf-8'))
+        self.assertNotIn('key',record['first_device'])
+
+    def test_same_account_updates_latest_and_retains_first_information(self):
+        with patch.object(binding.time,'time',return_value=100):self.store.bind(self.user,self.device)
+        first = next(iter(self.records().values()))
+        self.device['browser']['ua'] = 'New synthetic browser'
+        self.device['tailscale']['ip'] = '100.64.0.2'
+        with patch.object(binding.time,'time',return_value=200):self.store.bind(self.user,self.device)
+        after = next(iter(self.records().values()))
+        self.assertEqual(after['first_device'],first['first_device'])
+        self.assertEqual(after['first_seen'],100)
+        self.assertEqual(after['last_seen'],200)
+        self.assertEqual(after['last_device']['tailscale']['ip'],'100.64.0.2')
+        self.assertEqual(after['last_device']['browser']['ua'],'New synthetic browser')
+
+    def test_other_account_conflict_has_exact_generic_message_and_no_mutation(self):
+        self.store.bind(self.user,self.device)
+        before = self.path.read_bytes()
+        with self.assertRaises(binding.DeviceBoundError) as caught:
+            self.store.bind(self.other,self.device)
+        self.assertEqual(str(caught.exception),binding.CONFLICT_MESSAGE)
+        self.assertNotIn(self.user['username'],str(caught.exception))
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_deleted_and_recreated_same_username_cannot_reclaim_device(self):
+        self.store.bind(self.user,self.device)
+        recreated = dict(self.user,id='c'*32)
+        with self.assertRaises(binding.DeviceBoundError):
+            binding.DeviceBindings(self.path).bind(recreated,self.device)
+
+    def test_same_user_id_survives_case_or_display_name_change(self):
+        self.store.bind(self.user,self.device)
+        renamed = dict(self.user,username='RenamedPlayer')
+        self.store.bind(renamed,self.device)
+        self.assertEqual(next(iter(self.records().values()))['username'],'FirstPlayer')
+
+    def test_admin_and_edwardmu_case_variants_never_create_or_overwrite_binding(self):
+        for name in ('Admin','ADMIN','EdwardMu','edwardmu','eDwArDmU'):
+            self.store.bind({'username':name},None)
+        self.assertFalse(self.path.exists())
+        self.store.bind(self.user,self.device)
+        before = self.path.read_bytes()
+        for name in ('admin','EDWARDMU'):
+            self.store.bind({'id':'d'*32,'username':name},self.device)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_exempt_accounts_do_not_read_or_replace_broken_store(self):
+        self.path.parent.mkdir()
+        self.path.write_bytes(b'{bad private storage')
+        before = self.path.read_bytes()
+        self.store.bind({'username':'Admin'},self.device)
+        self.store.bind({'username':'EdwardMu'},self.device)
+        self.assertEqual(self.path.read_bytes(),before)
+        with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
+
+    def test_ip_change_uses_same_key_and_same_ip_other_stable_device_is_distinct(self):
+        self.store.bind(self.user,self.device)
+        self.device['tailscale']['ip'] = '100.64.0.9'
+        with self.assertRaises(binding.DeviceBoundError):self.store.bind(self.other,self.device)
+        self.device['key'] = 'tailscale:stable-device-two'
+        self.device['tailscale']['node_id'] = 'stable-device-two'
+        self.store.bind(self.other,self.device)
+        self.assertEqual(len(self.records()),2)
+
+    def test_raw_ip_or_ambiguous_device_keys_are_rejected(self):
+        for key in ('100.64.0.1','tailscale:100.64.0.1','tailscale:fd7a:115c:a1e0::1','browser:abc','tailscale:','tailscale:a/b','tailscale:'+'a'*161):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                self.store.bind(self.user,dict(self.device,key=key))
+        self.assertFalse(self.path.exists())
+
+    def test_metadata_bounds_types_and_ip_validation(self):
+        variants = [dict(self.device,browser={'ua':'x'*2049}),dict(self.device,browser={'screen_width':True}),
+                    dict(self.device,browser={'device_memory':float('nan')}),dict(self.device,browser={'max_touch_points':1025}),
+                    dict(self.device,browser={'hardware_concurrency':10**1000}),
+                    dict(self.device,browser={'timezone':'bad\nvalue'}),dict(self.device,tailscale={'node_id':'valid','ip':'not-an-ip'}),
+                    dict(self.device,tailscale={'node_id':False}),dict(self.device,tailscale=[])]
+        for device in variants:
+            with self.subTest(device_fields=list(device)),self.assertRaises(ValueError):self.store.bind(self.user,device)
+        self.assertFalse(self.path.exists())
+
+    def test_numeric_node_id_and_fractional_device_memory_are_allowed(self):
+        self.device['tailscale']['node_id'] = 123456
+        self.device['browser']['device_memory'] = 0.5
+        self.store.bind(self.user,self.device)
+        record = next(iter(self.records().values()))
+        self.assertEqual(record['first_device']['tailscale']['node_id'],'123456')
+        self.assertEqual(record['first_device']['browser']['device_memory'],0.5)
+
+    def test_root_ui_schema_boundary_values_and_absent_browser_are_accepted(self):
+        self.device['browser'] = dict(binding._BROWSER_NUMBERS)
+        self.device['browser'].update(platform='p'*80,language='l'*40,timezone='t'*80,ua='u'*512)
+        self.store.bind(self.user,self.device)
+        del self.device['browser']
+        self.store.bind(self.user,self.device)
+        self.assertEqual(next(iter(self.records().values()))['last_device']['browser'],{})
+
+    def test_atomic_replace_failure_preserves_first_and_latest_data(self):
+        self.store.bind(self.user,self.device)
+        before = self.path.read_bytes()
+        self.device['browser']['ua'] = 'Unsaved change'
+        with patch.object(binding.os,'replace',side_effect=OSError('fixture error')):
+            with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')),[])
+        self.store.bind(self.user,self.device)
+        self.assertEqual(next(iter(self.records().values()))['last_device']['browser']['ua'],'Unsaved change')
+
+    def test_clock_rollback_cannot_move_last_seen_backwards(self):
+        with patch.object(binding.time,'time',return_value=200):self.store.bind(self.user,self.device)
+        with patch.object(binding.time,'time',return_value=100):self.store.bind(self.user,self.device)
+        record = next(iter(self.records().values()))
+        self.assertEqual((record['first_seen'],record['last_seen']),(200,200))
+
+    def test_record_and_storage_size_limits_fail_closed(self):
+        self.store.bind(self.user,self.device)
+        before = self.path.read_bytes()
+        other_device = dict(self.device,key='tailscale:other-device')
+        with patch.object(binding,'MAX_BINDINGS',1):
+            with self.assertRaises(ValueError):self.store.bind(self.user,other_device)
+            self.store.bind(self.user,self.device)
+        self.path.write_bytes(before)
+        with patch.object(binding,'MAX_FILE_BYTES',len(before)-1):
+            with self.assertRaises(ValueError):self.store.bind(self.user,self.device)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_duplicate_json_keys_or_invalid_records_are_not_overwritten(self):
+        self.path.parent.mkdir()
+        for raw in (b'{"version":1,"version":1,"bindings":{}}',b'{"version":1,"bindings":{"bad":{}}}',b'{"version":2,"bindings":{}}'):
+            self.path.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
+            self.assertEqual(self.path.read_bytes(),raw)
+
+    def test_two_store_instances_race_for_one_device_have_exactly_one_winner(self):
+        barrier = threading.Barrier(2)
+        results = []
+        def attempt(user):
+            store = binding.DeviceBindings(self.path)
+            barrier.wait(timeout=5)
+            try:
+                store.bind(user,self.device)
+                results.append(user['id'])
+            except binding.DeviceBoundError:
+                results.append(None)
+        threads = [threading.Thread(target=attempt,args=(user,)) for user in (self.user,self.other)]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(timeout=10)
+        self.assertEqual(len(results),2)
+        self.assertEqual(sum(value is not None for value in results),1)
+        self.assertIn(next(iter(self.records().values()))['user_id'],results)
+
+    def test_hardlinked_store_cannot_be_read_or_overwritten(self):
+        self.store.bind(self.user,self.device)
+        os.link(self.path,self.root/'another-link.json')
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_parent_junction_cannot_redirect_store(self):
+        external = self.root/'external'
+        external.mkdir()
+        link = self.root/'redirected'
+        if os.name=='nt':
+            result = subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(link),str(external)],capture_output=True)
+            if result.returncode:self.skipTest('Junction fixture unavailable')
+        else:link.symlink_to(external,target_is_directory=True)
+        with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):
+            binding.DeviceBindings(link/'devices.json').bind(self.user,self.device)
+        self.assertEqual(list(external.iterdir()),[])
+
+
+if __name__=='__main__':
+    unittest.main()

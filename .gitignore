@@ -4,6 +4,7 @@ vendor/
 .venv/
 config.json
 users.json
+device-bindings.json
 worker-config.json
 state.json
 shutdowns.json

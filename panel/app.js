@@ -48,6 +48,36 @@ function sizeLabel(bytes) {
   return bytes >= 1073741824 ? (bytes / 1073741824).toFixed(2) + ' GB' : (bytes / 1048576).toFixed(1) + ' MB';
 }
 
+function deviceInformation() {
+  const device = {};
+  const text = (key, read, maximum) => {
+    try {
+      const value = read();
+      if (typeof value === 'string') {
+        const clean = value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, maximum);
+        if (clean) device[key] = clean;
+      }
+    } catch (_) { /* Browser privacy settings may hide individual fields. */ }
+  };
+  const number = (key, read, maximum, integer = true) => {
+    try {
+      const value = read();
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= maximum &&
+          (!integer || Number.isInteger(value))) device[key] = value;
+    } catch (_) { /* Missing device information never prevents login. */ }
+  };
+  text('platform', () => navigator.platform, 80);
+  text('language', () => navigator.language, 40);
+  text('timezone', () => Intl.DateTimeFormat().resolvedOptions().timeZone, 80);
+  number('screen_width', () => screen.width, 65536);
+  number('screen_height', () => screen.height, 65536);
+  number('color_depth', () => screen.colorDepth, 128);
+  number('hardware_concurrency', () => navigator.hardwareConcurrency, 1024);
+  number('device_memory', () => navigator.deviceMemory, 4096, false);
+  number('max_touch_points', () => navigator.maxTouchPoints, 1024);
+  return device;
+}
+
 async function request(path, body) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -365,7 +395,7 @@ $('login-form').onsubmit = async event => {
   const loading = window.PageLoading, token = loading ? loading.begin('正在登录…') : null;
   const button = event.currentTarget.querySelector('button'); button.disabled = true;
   authVersion++;
-  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value}); csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
+  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value, device: deviceInformation()}); csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
   catch (error) {
     message(error.message);
     if (loading && (error.timeout || !error.status || error.status >= 500)) loading.fail(error.message);

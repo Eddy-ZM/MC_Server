@@ -27,7 +27,7 @@ class Element {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const response = (data, status = 200) => ({ok: status < 400, status, json: async () => data});
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return {promise, resolve, reject}; }
-function makeEnvironment(login = true) {
+function makeEnvironment(login = true, browser = {}) {
   const elements = new Map(), events = new Map(), timers = new Map(), intervals = [], calls = [], confirms = [];
   const server = (id, can = true, state = 'stopped') => ({id, name: id === 'first' ? 'First Server' : 'Second Server', port: 25565, state, label: state === 'ended' ? '已结束' : state, can_start: can});
   const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, user:{id:'player',username:'Player',role:'user'}, users:[{id:'player',username:'Player'}], servers: [server('first'), server('second')], routes: new Map()};
@@ -35,7 +35,7 @@ function makeEnvironment(login = true) {
   document.getElementById('login-form').append(new Element('button'));
   document.getElementById('new-user-form').append(new Element('button'));
   let nextTimer = 0;
-  const context = vm.createContext({document, window: {confirm(text) { confirms.push(text); return env.confirmValue; }}, AbortController,
+  const context = vm.createContext({...browser, document, window: {confirm(text) { confirms.push(text); return env.confirmValue; }}, AbortController,
     setTimeout(callback, milliseconds) { const id = ++nextTimer; timers.set(id, {callback, milliseconds}); return id; },
     clearTimeout(id) { timers.delete(id); }, setInterval(callback) { intervals.push(callback); return ++nextTimer; },
     fetch: async (url, options) => {
@@ -86,9 +86,43 @@ function hanging(options) {
     env.$('password').value='typed-fixture-password';
     await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
     const login=env.calls.find(call=>call.url==='/api/login');
-    assert.deepEqual(JSON.parse(login.options.body),{username:'Player',password:'typed-fixture-password'});
+    const body=JSON.parse(login.options.body);
+    assert.equal(body.username,'Player');assert.equal(body.password,'typed-fixture-password');assert.equal(typeof body.device,'object');
     assert.equal(env.$('password').value,'');assert.equal(env.$('current-user').textContent,'Player');
     assert.equal(env.$('user-admin').hidden,true);
+  });
+  await test('login sends only bounded basic device fields and never supplies a client-side User-Agent',async()=>{
+    const env=makeEnvironment(false,{navigator:{platform:'Win32',language:'zh-CN',hardwareConcurrency:16,deviceMemory:0.5,maxTouchPoints:0},screen:{width:1920,height:1080,colorDepth:24},Intl:{DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:'Europe/London'})})}});await settle();
+    env.$('user-list').children[0].onclick();env.$('password').value='fixture';
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    const request=env.calls.find(call=>call.url==='/api/login');
+    assert.deepEqual(JSON.parse(request.options.body).device,{platform:'Win32',language:'zh-CN',timezone:'Europe/London',screen_width:1920,screen_height:1080,color_depth:24,hardware_concurrency:16,device_memory:0.5,max_touch_points:0});
+    assert.equal(Object.keys(request.options.headers).some(name=>name.toLowerCase()==='user-agent'),false);
+    assert.ok(html.includes('普通账号首次登录后绑定当前 Tailscale 设备；Admin 和 EdwardMu 不受限制。'));
+  });
+  await test('missing or privacy-blocked device APIs cannot prevent password login',async()=>{
+    const blocked=new Proxy({},{get(){throw new Error('Privacy blocked');}});
+    for(const browser of [{navigator:undefined,screen:undefined,Intl:undefined},{navigator:blocked,screen:blocked,Intl:blocked}]){
+      const env=makeEnvironment(false,browser);await settle();env.$('user-list').children[0].onclick();
+      await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+      const login=env.calls.find(call=>call.url==='/api/login');assert.ok(login);
+      assert.deepEqual(JSON.parse(login.options.body).device,{});assert.equal(env.$('login').hidden,true);
+    }
+  });
+  await test('malformed device fields are independently omitted and strings are short and free of controls',async()=>{
+    const navigator={platform:'A'.repeat(200)+'\n',language:'zh\u0000-CN',hardwareConcurrency:Infinity,deviceMemory:NaN,maxTouchPoints:-1};
+    Object.defineProperty(navigator,'unusedSerial',{get(){throw new Error('Must never read serial identifiers');}});
+    const env=makeEnvironment(false,{navigator,screen:{width:999999999,height:1080.5,colorDepth:'24'},Intl:{DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:'T'.repeat(200)})})}});await settle();env.$('user-list').children[0].onclick();
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    const body=JSON.parse(env.calls.find(call=>call.url==='/api/login').options.body);
+    assert.deepEqual(body.device,{platform:'A'.repeat(80),language:'zh-CN',timezone:'T'.repeat(80)});
+  });
+  await test('backend device-binding rejection remains an ordinary visible login error without polling or retries',async()=>{
+    const env=makeEnvironment(false);await settle();env.$('user-list').children[0].onclick();
+    env.routes.set('/api/login',()=>response({error:'此账号已绑定其他 Tailscale 设备'},403));
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    assert.ok(env.$('message').textContent.includes('已绑定其他'));assert.equal(env.calls.filter(call=>call.url==='/api/status').length,0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,1);assert.equal(env.$('login-form').querySelector('button').disabled,false);
   });
   await test('switching selected users clears passwords and literal usernames cannot inject HTML',async()=>{
     const env=makeEnvironment(false);await settle();

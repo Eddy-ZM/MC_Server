@@ -34,7 +34,7 @@ try {
     $hashHex=[Convert]::ToHexString($hash).ToLowerInvariant()
     $accounts=[ordered]@{version=1;users=@([ordered]@{id=[Guid]::NewGuid().ToString('N');username='Admin';minecraft_name=$AdminMinecraftName;role='admin';algorithm='pbkdf2-sha256';iterations=600000;salt=$saltHex;password_hash=$hashHex})}
     $accounts | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'users.json') -Encoding UTF8
-    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);users_required=$true;servers=@()}
+    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);users_required=$true;device_binding_required=$true;servers=@()}
     $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'config.json') -Encoding UTF8
 } finally {[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer);$password=$null}
 $rsa=[Security.Cryptography.RSA]::Create(3072)
