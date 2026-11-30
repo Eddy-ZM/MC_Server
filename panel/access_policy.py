@@ -14,6 +14,9 @@ MAX_LIST_BYTES=1024*1024
 MAX_PLAYERS=10000
 ACCESS_PROPERTIES={'white-list':'true','enforce-whitelist':'true','op-permission-level':'4'}
 _PLAYER=re.compile(r'[A-Za-z0-9_]{3,16}')
+# Forge's built-in automation profile is written to ops.json by server mods.
+# It is not a playable account; accept only its exact upstream name and UUID.
+_FORGE_MINECRAFT_UUID='41c82c87-7afb-4024-ba57-13d2c99cae77'
 _UUID=re.compile(r'(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})')
 
 
@@ -67,9 +70,12 @@ def read_access_list(path,*,operators=False):
         raise PackError('Minecraft 访问名单结构无效或人数超过上限')
     result={}
     for entry in entries:
-        if not isinstance(entry,dict) or not isinstance(entry.get('name'),str) or not _PLAYER.fullmatch(entry['name']):
+        if not isinstance(entry,dict) or not isinstance(entry.get('name'),str):
             raise PackError('Minecraft 访问名单玩家条目无效')
         normalized=dict(entry,uuid=player_uuid(entry.get('uuid')))
+        forge_profile=operators and entry['name']=='[Minecraft]' and normalized['uuid']==_FORGE_MINECRAFT_UUID
+        if not _PLAYER.fullmatch(entry['name']) and not forge_profile:
+            raise PackError('Minecraft 访问名单玩家条目无效')
         if operators and (type(entry.get('level')) is not int or not 0<=entry['level']<=4 or type(entry.get('bypassesPlayerLimit')) is not bool):
             raise PackError('Minecraft 管理员条目权限无效')
         previous=result.get(normalized['uuid'])

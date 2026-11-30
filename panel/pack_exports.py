@@ -9,6 +9,7 @@ import zipfile
 from pack_analysis import PackError, inspect_mods
 from pack_prepare import CONTENT_FOLDERS, fetch, safe_relative
 from bundled_mods import content_sources, resolve_references, matches_file
+from pack_compatibility import compatible_files
 
 CLIENT_FOLDERS=set(CONTENT_FOLDERS)|{'shaderpacks','schematics','journeymap','xaero','fancymenu','essential'}
 PRIVATE_DIRS={'saves','world','worlds','logs','crash-reports','screenshots','backups','accounts','auth','cache',
@@ -120,6 +121,8 @@ def build_client_export(analysis,extracted,destination,cache,notify):
                 mapping[relative.as_posix()]=file;break
             except (OSError,ValueError) as error:errors.append(type(error).__name__)
         else:raise PackError('客户端清单文件无法下载：'+relative.name)
+    mapping,fixes=compatible_files(analysis,mapping,cache,notify)
+    warnings.extend(fixes)
     # A server-only archive can seed a minimal client, but do not ship mods
     # whose own metadata explicitly declares server-only execution.
     if analysis.get('source_kind')=='server':

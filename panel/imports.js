@@ -7,9 +7,10 @@
   const namePattern = /^(.+?)[\s_+\-]*v?\d+(?:\.\d+)*(?:[-_][A-Za-z][A-Za-z0-9.]*)?[\s_+\-]*(?:NeoForge|Forge|Fabric|Quilt|Vanilla|原版)[\s_+\-]*v?\d+(?:\.\d+)+(?:[-_][A-Za-z][A-Za-z0-9.]*)?$/i;
   const nameError = '请按“整合包名 + 版本号 + 所用 Forge/Fabric 版本号”命名，或留空由网站自动命名。';
   const labels = {queued:'等待处理', uploading:'正在上传', analyzing:'正在检查', preparing:'正在准备服务端', testing:'正在开服测试', packaging:'制作 CurseForge 客户端下载', registering:'正在创建服务器', ready:'已加入服务器', failed:'检查未通过', interrupted:'处理已中断'};
-  const controllers = new Set(), rows = new Map(), notifiedReady = new Set();
+  const controllers = new Set(), notifiedReady = new Set();
   let authenticated = false, csrf = '', generation = 0, polling = null;
-  let uploading = false, pollBusy = false, detailBusy = false, detailQueued = false, selected = null;
+  let opened = false, uploading = false, detailBusy = false, detailQueued = false, selected = null;
+  let submitted = false, terminal = false;
   let nameChecked = false;
 
   function validProjectName(value) {
@@ -66,6 +67,7 @@
   function stale(version) { return version !== generation || !authenticated; }
   function resetUploadControls() {
     $('import-submit').disabled = uploading;
+    $('import-close').disabled = uploading;
     for (const id of ['import-file','import-kind','import-name','import-eula']) $(id).disabled = uploading;
   }
 
@@ -98,26 +100,25 @@
     } finally { clearTimeout(timeout); controllers.delete(controller); }
   }
 
+  function stopPolling() {
+    if (polling !== null) clearInterval(polling);
+    polling = null;
+  }
+  function startPolling() {
+    if (polling !== null || !authenticated || !opened || !selected || !submitted || terminal) return;
+    polling = setInterval(() => { if (!document.hidden) void refreshDetail(); }, 3000);
+  }
   function renderJob(job) {
-    if (!job || !jobPattern.test(job.id || '')) return;
-    let row = rows.get(job.id);
-    if (!row) {
-      const button = document.createElement('button'), name = document.createElement('span'), state = document.createElement('span');
-      button.type = 'button'; button.className = 'import-job'; name.className = 'import-job-name'; state.className = 'import-job-state';
-      button.append(name,state); $('import-jobs').append(button);
-      row = {button,name,state,job}; rows.set(job.id,row);
-      button.onclick = () => selectJob(job.id);
-    }
-    if (['ready','failed','interrupted'].includes(job.status)) {
+    if (!opened || !job || job.id !== selected || !jobPattern.test(job.id || '')) return;
+    terminal = ['ready','failed','interrupted'].includes(job.status);
+    if (terminal) {
+      stopPolling();
       const key = job.id + ':' + job.status;
       if (observedJobs.has(job.id) && !notifiedTerminal.has(key)) {
         notifiedTerminal.add(key);
         say((job.name || job.filename || '整合包') + '：' + (job.message || (job.status === 'ready' ? '服务器已创建。' : '导入未完成，请查看测试日志。')), {key:'import-terminal:' + key,kind:job.status === 'ready' ? 'success' : 'error'});
       }
     } else observedJobs.add(job.id);
-    row.job = job; row.name.textContent = publicText(job.name || job.filename || '整合包导入');
-    row.state.textContent = labels[job.stage] || labels[job.status] || '处理中';
-    row.button.setAttribute('aria-current', String(selected === job.id));
     if (job.status === 'ready' && !notifiedReady.has(job.id)) {
       notifiedReady.add(job.id);
       if (typeof window.refreshStatus === 'function') void window.refreshStatus(true);
@@ -125,7 +126,7 @@
   }
 
   function renderDetail(job) {
-    if (!job || job.id !== selected) return;
+    if (!opened || !job || job.id !== selected) return;
     $('import-detail').hidden = false;
     $('import-detail-title').textContent = publicText(job.name || job.filename || '整合包导入');
     $('import-detail-stage').textContent = (labels[job.status] || '处理中') +
@@ -152,23 +153,15 @@
     if (pane.textContent !== text) { pane.textContent = text; pane.scrollTop = atEnd ? pane.scrollHeight : top; }
   }
 
-  function selectJob(id) {
-    if (!authenticated || !jobPattern.test(id)) return;
-    selected = id;
-    for (const [key,row] of rows) row.button.setAttribute('aria-current', String(key === id));
-    $('import-detail').hidden = false; $('import-log').textContent = '正在读取任务…';
-    const row = rows.get(id); if (row) renderDetail(row.job);
-    void refreshDetail(true);
-  }
-
   async function refreshDetail(force = false) {
-    if (!authenticated || !selected) return;
+    if (!authenticated || !opened || !selected || uploading) return;
     if (detailBusy) { if (force) detailQueued = true; return; }
-    detailBusy = true;
+    detailBusy = true; $('import-refresh').disabled = true;
     const id = selected, version = generation;
     try {
       const data = await api('/api/imports/' + id);
       if (stale(version) || id !== selected) return;
+      if (!data.job || data.job.id !== id) throw new Error('服务器返回的任务编号不正确。');
       window.PanelNotice.forget('import-detail-error:' + id);
       renderJob(data.job); renderDetail(data.job);
     } catch (error) {
@@ -176,36 +169,50 @@
       if (error.status === 401) { setAuthenticated(false); say('登录已过期，请重新登录。'); } else say(error.message,{key:'import-detail-error:' + id,kind:'error'});
     } finally {
       if (version === generation) {
-        detailBusy = false;
+        detailBusy = false; $('import-refresh').disabled = false;
         if (detailQueued) { detailQueued = false; void refreshDetail(); }
       }
     }
   }
 
-  async function refreshJobs() {
-    if (!authenticated || pollBusy) return;
-    const version = generation;
-    pollBusy = true; $('import-refresh').disabled = true;
-    try {
-      const data = await api('/api/imports');
-      if (stale(version)) return;
-      window.PanelNotice.forget('import-list-error');
-      const jobs = Array.isArray(data.jobs) ? data.jobs : [], valid = new Set();
-      for (const job of jobs) { if (job && jobPattern.test(job.id || '')) { valid.add(job.id); renderJob(job); } }
-      for (const [id,row] of rows) if (!valid.has(id)) { row.button.remove(); rows.delete(id); }
-      $('import-empty').hidden = rows.size > 0;
-      if (selected && !valid.has(selected) && !uploading) { selected = null; $('import-detail').hidden = true; $('import-log').textContent = ''; clearDownloads(); }
-      if (!selected && rows.size) selectJob(rows.keys().next().value);
-      else if (selected) void refreshDetail();
-    } catch (error) {
-      if (stale(version) || error.stale) return;
-      if (error.status === 401) { setAuthenticated(false); say('登录已过期，请重新登录。'); } else say(error.message,{key:'import-list-error',kind:'error'});
-    } finally { if (version === generation) { pollBusy = false; $('import-refresh').disabled = false; } }
+  function resetTask() {
+    generation++; stopPolling();
+    for (const controller of controllers) controller.abort();
+    controllers.clear();
+    detailBusy = false; detailQueued = false; selected = null; submitted = false; terminal = false;
+    observedJobs.clear(); notifiedTerminal.clear(); notifiedReady.clear();
+    for (const id of ['import-log','import-detail-title','import-detail-stage','import-detail-analysis','import-detail-result']) $(id).textContent = '';
+    $('import-upload').hidden = true; $('import-progress').value = 0; $('import-upload-label').textContent = '';
+    $('import-detail').hidden = true; $('import-refresh').hidden = true; $('import-refresh').disabled = false;
+    clearDownloads(); say('');
+    $('import-dialog').removeAttribute('data-task'); $('import-dialog').scrollTop = 0;
+    $('import-form').hidden = false;
+  }
+  function resetForm() {
+    $('import-file').value = ''; $('import-name').value = ''; $('import-kind').value = 'auto'; $('import-eula').checked = false;
+    nameChecked = false; nameWarning(false);
+  }
+  function open() {
+    if (!authenticated) return false;
+    if (opened) return true;
+    resetTask(); resetForm(); uploading = false; resetUploadControls(); window.PanelNotice.clear();
+    opened = true; $('import-dialog').showModal();
+    return true;
+  }
+  function close(force = false) {
+    if (uploading && !force) {
+      say('文件正在上传，请等待提交完成后再关闭窗口。');
+      return false;
+    }
+    if (!opened) return true;
+    opened = false; resetTask(); resetForm(); uploading = false; resetUploadControls(); window.PanelNotice.clear();
+    if ($('import-dialog').open) $('import-dialog').close();
+    return true;
   }
 
   async function upload(event) {
     event.preventDefault();
-    if (!authenticated || uploading) return;
+    if (!authenticated || !opened || uploading) return;
     const file = $('import-file').files && $('import-file').files[0], name = $('import-name').value.trim(), kind = $('import-kind').value;
     if (!file) return say('请选择整合包文件。');
     if (!/\.(zip|mrpack|7z|rar|tar|tar\.gz|tgz)$/i.test(file.name)) return say('请选择 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ 或 TGZ 文件。');
@@ -213,6 +220,7 @@
     if (!$('import-eula').checked) return say('请先确认 Minecraft EULA 和安装测试授权。');
     if (!['auto','server','client'].includes(kind)) return say('请选择有效的整合包类型。');
     if (!checkName()) return say(nameError);
+    resetTask();
     const version = generation;
     uploading = true; resetUploadControls(); say('正在创建导入任务…');
     $('import-upload').hidden = false; $('import-progress').value = 0;
@@ -224,7 +232,8 @@
       if (!job || !jobPattern.test(job.id || '')) throw new Error('服务器返回的任务编号不正确。');
       const chunkSize = created.chunk_size || DEFAULT_CHUNK;
       if (!Number.isSafeInteger(chunkSize) || chunkSize < 65536 || chunkSize > 8 * 1024 * 1024) throw new Error('服务器返回的上传分块大小不正确。');
-      selected = job.id; renderJob(job); renderDetail(job); $('import-empty').hidden = true;
+      selected = job.id; renderJob(job); renderDetail(job); $('import-refresh').hidden = false;
+      $('import-form').hidden = true; $('import-dialog').setAttribute('data-task','true'); $('import-dialog').scrollTop = 0;
       for (let offset = 0; offset < file.size;) {
         if (stale(version)) return;
         const end = Math.min(offset + chunkSize, file.size), chunk = file.slice(offset, end);
@@ -238,43 +247,36 @@
         $('import-upload-label').textContent = percent + '% · ' + size(offset) + ' / ' + size(file.size);
         if (data.job) { renderJob(data.job); renderDetail(data.job); }
       }
+      $('import-upload').hidden = true;
+      submitted = true;
       say('上传完成，正在提交检查与开服测试…');
       const started = await api('/api/imports/' + job.id + '/start', {});
       if (stale(version)) return;
       if (started.job) { renderJob(started.job); renderDetail(started.job); }
       say('已开始检查。通过测试后，服务器会自动加入列表。');
       $('import-file').value = '';
-      void refreshJobs();
+
     } catch (error) {
       if (stale(version) || error.stale) return;
       if (error.code === 'invalid_project_name') { nameChecked = true; nameWarning(true); }
       if (error.status === 401) setAuthenticated(false);
       else say(error.message + ' 不会自动重复提交，请刷新任务确认处理状态。');
-    } finally { if (version === generation) { uploading = false; resetUploadControls(); } }
+    } finally {
+      if (version === generation) {
+        uploading = false; resetUploadControls();
+        if (submitted) { startPolling(); void refreshDetail(); }
+      }
+    }
   }
 
   function setAuthenticated(active) {
     active = Boolean(active);
     if (active === authenticated) return;
-    authenticated = active; generation++;
+    authenticated = active;
     $('import-panel').hidden = !active;
     window.PanelNotice.clearScope();
-    if (active) {
-      polling = setInterval(() => { if (!document.hidden) void refreshJobs(); }, 3000);
-      void refreshJobs();
-    } else {
-      if (polling !== null) clearInterval(polling);
-      polling = null;
-      for (const controller of controllers) controller.abort();
-      controllers.clear(); csrf = ''; uploading = false; pollBusy = false; detailBusy = false; detailQueued = false; selected = null;
-      rows.clear(); notifiedReady.clear(); observedJobs.clear(); notifiedTerminal.clear(); $('import-jobs').replaceChildren();
-      $('import-file').value = ''; $('import-name').value = ''; $('import-eula').checked = false;
-      nameChecked = false; nameWarning(false);
-      $('import-log').textContent = ''; $('import-detail-title').textContent = ''; $('import-detail-stage').textContent = '';
-      $('import-detail-analysis').textContent = ''; $('import-detail-result').textContent = ''; say('');
-      clearDownloads();
-      $('import-upload').hidden = true; $('import-detail').hidden = true; $('import-empty').hidden = false;
-      $('import-refresh').disabled = false; resetUploadControls();
+    if (!active) {
+      close(true); resetTask(); resetForm(); csrf = ''; uploading = false; resetUploadControls();
     }
   }
 
@@ -286,7 +288,12 @@
   };
   nameWarning(false);
   clearDownloads();
-  $('import-refresh').onclick = () => refreshJobs();
-  document.addEventListener('visibilitychange', () => { if (authenticated && !document.hidden) void refreshJobs(); });
-  window.ImportPanel = Object.freeze({setAuthenticated, setCsrf(value) { csrf = typeof value === 'string' ? value : ''; }});
+  resetTask();
+  $('import-open').onclick = open;
+  $('import-close').onclick = () => close();
+  $('import-dialog').oncancel = event => { event.preventDefault(); close(); };
+  $('import-dialog').onclose = () => { if (!$('import-dialog').open && opened) close(true); };
+  $('import-refresh').onclick = () => refreshDetail(true);
+  document.addEventListener('visibilitychange', () => { if (authenticated && opened && selected && !terminal && !document.hidden) void refreshDetail(); });
+  window.ImportPanel = Object.freeze({setAuthenticated, open, close, setCsrf(value) { csrf = typeof value === 'string' ? value : ''; }});
 })();

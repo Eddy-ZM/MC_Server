@@ -24,6 +24,11 @@ IMPORT_ROOT = Path(r'D:\MinecraftImportWork')
 SERVER_ROOT = Path(r'D:\MinecraftServer')
 CONFIG = IMPORT_ROOT / 'worker-config.json'
 DONE_PATTERN = r'Done \([^\r\n]*\)! For help|Done \([^\r\n]*\)!'
+_STARTUP_FATAL = re.compile(
+    r'(?m)^\[[^\r\n\]]+\]\s+\[(?:Server thread|ServerMain)/(?:ERROR|FATAL)\]'
+    r'(?:\s+\[(?:minecraft/)?MinecraftServer\])?:\s*'
+    r'(?:Encountered an unexpected exception|Failed to start (?:the )?minecraft server|Exception in server tick loop)\b',
+    re.IGNORECASE)
 _LOCK = threading.RLock()
 _VENDOR = Path(__file__).resolve().parent/'vendor'
 if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
@@ -426,11 +431,34 @@ def _owns_listener(pid,port):
     except (psutil.Error,OSError):return False
 
 
+def startup_failure(text):
+    """Summarize a fatal marker from this process's log, not arbitrary mod errors.
+
+    Files under crash-reports may be uploaded or left by another run, so they
+    are never evidence of a new failure. Stack detail is read only after a
+    Minecraft server fatal marker in the live output.
+    """
+    match = _STARTUP_FATAL.search(text)
+    if not match:
+        return None
+    block = text[match.end():match.end()+65536]
+    mod = re.search(r'Caught exception from\s+([^\r\n]+)', block)
+    cause = re.search(r'Caused by:\s*([^\r\n]+)', block)
+    parts = []
+    if mod:
+        parts.append('Caught exception from ' + mod[1].strip())
+    if cause:
+        parts.append(cause[1].strip())
+    details = '；'.join(parts)
+    details = ''.join(char for char in details if ord(char) >= 32 and ord(char) != 127)[:650]
+    return '服务端启动异常' + ('：' + details if details else '，请查看检查与测试日志')
+
+
 def run_isolated(java,arguments,cwd,timeout=600,log_path=None,*,stop_when_ready=False,ready_pattern=DONE_PATTERN,memory_mb=4096,expected_port=None):
     if not 1<=timeout<=1200:raise ValueError('Invalid isolation timeout')
     if expected_port is not None and (type(expected_port) is not int or not 1<=expected_port<=65535):
         raise ValueError('Invalid expected listener port')
-    started=time.monotonic();ready=False;timed_out=False;exit_code=None;resource_failure=None
+    started=time.monotonic();ready=False;timed_out=False;exit_code=None;resource_failure=None;startup_error=None
     last_disk_check=last_size_check=0
     try:
         with spawn_isolated(java,arguments,cwd,log_path=log_path,memory_mb=memory_mb) as process:
@@ -454,6 +482,16 @@ def run_isolated(java,arguments,cwd,timeout=600,log_path=None,*,stop_when_ready=
                     if total>32*1024**3:
                         resource_failure='The isolated sandbox exceeded its disk allowance';break
                 tail=process.tail()
+                if stop_when_ready:
+                    startup_error=startup_failure(tail)
+                    if startup_error:
+                        # Pipe output can deliver the fatal line before its
+                        # stack. Allow one short reader turn, then terminate
+                        # this contained job even if a background thread hangs.
+                        time.sleep(.1)
+                        tail=process.tail()
+                        startup_error=startup_failure(tail) or startup_error
+                        break
                 if re.search(ready_pattern,tail) and (expected_port is None or _owns_listener(process.pid,expected_port)):
                     ready=True
                     if stop_when_ready:
@@ -471,9 +509,9 @@ def run_isolated(java,arguments,cwd,timeout=600,log_path=None,*,stop_when_ready=
                     break
                 time.sleep(.25)
             tail=process.tail()
-        return {'passed':not timed_out and not resource_failure and exit_code==0 and (ready if stop_when_ready else True),
+        return {'passed':not timed_out and not resource_failure and not startup_error and exit_code==0 and (ready if stop_when_ready else True),
                 'backend':'windows-appcontainer-v1','exit_code':exit_code,'timed_out':timed_out,
-                'resource_failure':resource_failure,
+                'resource_failure':resource_failure,'startup_failure':startup_error,
                 'ready_detected':ready,'elapsed_seconds':round(time.monotonic()-started,2),'log_tail':tail[-65536:]}
     except (SandboxUnavailable,OSError) as error:
         return {'passed':False,'backend':'windows-appcontainer-v1','status':'sandbox_unavailable',

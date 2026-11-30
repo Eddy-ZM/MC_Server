@@ -346,6 +346,7 @@ class ImportService:
         self._note(key, f"识别到 {analysis['name']}，Minecraft {analysis['minecraft']}，{analysis['loader_kind']} {analysis.get('loader_version','')}", status='preparing', stage='preparing')
         plan = prepare_pack(analysis, directory/'extracted', directory/'sandbox', self.root/'cache', lambda message: self._note(key, message))
         analysis['removed_client_mods'] = plan.get('removed_client_mods', [])
+        analysis['compatibility_fixes'] = plan.get('compatibility_fixes', [])
         config = isolated_worker._read_config()
         java = config.get('runtimes', {}).get('java'+str(plan['java_major']))
         if not java:
@@ -360,7 +361,7 @@ class ImportService:
         outcome = isolated_worker.run_isolated(java, args, sandbox, timeout=600, log_path=directory/'boot.log', stop_when_ready=True, expected_port=test_port)
         self._note(key, outcome.get('log_tail', ''))
         if not outcome.get('passed'):
-            reason = '测试超时' if outcome.get('timed_out') else '启动未达到就绪状态或未能正常保存退出'
+            reason = outcome.get('startup_failure') or ('测试超时' if outcome.get('timed_out') else '启动未达到就绪状态或未能正常保存退出')
             raise PackError(reason+'；请查看测试日志中的缺失依赖、客户端模组或版本不兼容信息')
         if shutil.disk_usage(self.root).free < MIN_FREE:
             raise PackError('测试通过，但主机剩余空间不足，未发布服务器')

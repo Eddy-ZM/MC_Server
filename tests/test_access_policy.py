@@ -48,6 +48,24 @@ class AccessPolicyTests(unittest.TestCase):
         policy.apply_creator_access(self.root,OWNER)
         self.assertEqual(json.loads((self.root/'ops.json').read_text()),[{'uuid':OWNER['minecraft_uuid'],'name':'FixturePlayer','level':4,'bypassesPlayerLimit':True}])
 
+    def test_forge_builtin_fake_operator_is_preserved_without_blocking_creator(self):
+        fake={'uuid':'41c82c87-7afb-4024-ba57-13d2c99cae77','name':'[Minecraft]','level':4,'bypassesPlayerLimit':False}
+        (self.root/'ops.json').write_text(json.dumps([fake]))
+        policy.apply_creator_access(self.root,OWNER)
+        operators=policy.read_access_list(self.root/'ops.json',operators=True)
+        self.assertEqual(operators[0],fake)
+        self.assertEqual(operators[1]['name'],OWNER['minecraft_name']);self.assertEqual(operators[1]['level'],4)
+        self.assertEqual(policy.read_access_list(self.root/'whitelist.json'),[{'uuid':OWNER['minecraft_uuid'],'name':OWNER['minecraft_name']}])
+
+    def test_forge_fake_profile_exception_does_not_allow_arbitrary_names_or_whitelisting(self):
+        fake={'uuid':'41c82c87-7afb-4024-ba57-13d2c99cae77','name':'[Minecraft]','level':4,'bypassesPlayerLimit':False}
+        for entry in (dict(fake,uuid=OTHER['uuid']),dict(fake,name='[Other]'),dict(fake,level=99),dict(fake,bypassesPlayerLimit='false')):
+            with self.subTest(entry=entry):
+                (self.root/'ops.json').write_text(json.dumps([entry]))
+                with self.assertRaises(PackError):policy.read_access_list(self.root/'ops.json',operators=True)
+        (self.root/'whitelist.json').write_text(json.dumps([fake]))
+        with self.assertRaises(PackError):policy.read_access_list(self.root/'whitelist.json')
+
     def test_malformed_or_large_list_never_overwrites_other_file(self):
         for bad in ('{}','[{}]','not-json'):
             (self.root/'ops.json').write_text(bad)

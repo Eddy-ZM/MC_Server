@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname,'..','..','panel','imports.js
 const html = fs.readFileSync(path.join(__dirname,'..','..','panel','imports.html.fragment'),'utf8');
 const ID = 'a'.repeat(32);
 class Element {
-  constructor(tag='div') { this.tagName=tag; this.children=[]; this.hidden=false; this.disabled=false; this.value=''; this.checked=false; this.files=[]; this.textContent=''; this.scrollTop=0; this.scrollHeight=500; this.clientHeight=100; this.className=''; this.attributes=new Map(); this.events=new Map(); this.classList={contains:name=>this.className.split(/\s+/).includes(name),toggle:(name,enabled)=>{const names=new Set(this.className.split(/\s+/).filter(Boolean)); if(enabled===undefined)enabled=!names.has(name); if(enabled)names.add(name);else names.delete(name);this.className=[...names].join(' ');return enabled;}}; }
+  constructor(tag='div') { this.tagName=tag; this.children=[]; this.hidden=false; this.disabled=false; this.value=''; this.checked=false; this.files=[]; this.textContent=''; this.open=false; this.scrollTop=0; this.scrollHeight=500; this.clientHeight=100; this.className=''; this.attributes=new Map(); this.events=new Map(); this.classList={contains:name=>this.className.split(/\s+/).includes(name),toggle:(name,enabled)=>{const names=new Set(this.className.split(/\s+/).filter(Boolean)); if(enabled===undefined)enabled=!names.has(name); if(enabled)names.add(name);else names.delete(name);this.className=[...names].join(' ');return enabled;}}; }
   append(...nodes) { for(const node of nodes){node.parentNode=this;this.children.push(node);} }
   replaceChildren(...nodes) { this.children=[];this.append(...nodes); }
   remove() { if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(x=>x!==this); }
@@ -15,7 +15,11 @@ class Element {
   getAttribute(name){return this.attributes.has(name)?this.attributes.get(name):null;}
   removeAttribute(name){this.attributes.delete(name);delete this[name];}
   addEventListener(name,callback){this.events.set(name,callback);}
+  showModal(){this.open=true;}
+  close(){const active=this.open;this.open=false;if(active&&typeof this.onclose==='function')this.onclose();if(active&&this.events.has('close'))this.events.get('close')({target:this});}
   focus(){}
+  get value(){return this._value;}
+  set value(value){this._value=value;if(value==='')this.files=[];}
   set innerHTML(value){throw new Error('Unsafe HTML rendering');}
 }
 const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
@@ -25,7 +29,7 @@ function file(name='Pack.zip',size=9*1024*1024){return{name,size,slices:[],slice
 function environment(){
   const elements=new Map(),intervals=new Map(),timers=new Map(),events=new Map(),calls=[],routes=new Map();let counter=0;
   const env={calls,routes,intervals,timers,jobs:[],readyRefreshes:0,job:{id:ID,filename:'Pack.zip',name:'Pack',status:'uploading',uploaded:0,size:0,message:'Uploading'}};
-  const document={hidden:false,getElementById(id){if(!elements.has(id)){const element=new Element(),tag=html.match(new RegExp('<[^>]+\\bid=["\']'+id+'["\'][^>]*>'));if(tag){const style=tag[0].match(/\bclass=["']([^"']*)["']/);if(style)element.className=style[1];for(const value of tag[0].matchAll(/\b(aria-[\w-]+)=["']([^"']*)["']/g))element.setAttribute(value[1],value[2]);}elements.set(id,element);}return elements.get(id);},createElement(tag){return new Element(tag);},addEventListener(name,callback){events.set(name,callback);}};
+  const document={hidden:false,getElementById(id){if(!elements.has(id)){const element=new Element(),tag=html.match(new RegExp('<[^>]+\\bid=["\']'+id+'["\'][^>]*>'));if(tag){const style=tag[0].match(/\bclass=["']([^"']*)["']/);if(style)element.className=style[1];if(/\shidden(?:\s|>|=)/.test(tag[0]))element.hidden=true;for(const value of tag[0].matchAll(/\b(aria-[\w-]+)=["']([^"']*)["']/g))element.setAttribute(value[1],value[2]);}elements.set(id,element);}return elements.get(id);},createElement(tag){return new Element(tag);},addEventListener(name,callback){events.set(name,callback);}};
   env.$=id=>document.getElementById(id);env.$('import-kind').value='auto';env.$('import-panel').hidden=true;
   const window={refreshStatus(){env.readyRefreshes++;}};
   const sandbox={document,window,AbortController,console,
@@ -45,11 +49,15 @@ function environment(){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'..','..','panel','notifications.js'),'utf8'),context);
   vm.runInContext(source,context);
   env.panel=window.ImportPanel;env.events=events;
-  env.login=async()=>{env.panel.setCsrf('fixture-csrf');env.panel.setAuthenticated(true);await settle();};
+  env.open=()=>env.panel.open();
+  env.close=()=>env.panel.close();
+  env.login=async(open=true)=>{env.panel.setCsrf('fixture-csrf');env.panel.setAuthenticated(true);if(open)env.open();await settle();};
   env.submit=()=>env.$('import-form').onsubmit({preventDefault(){}});
   env.choose=(selected=file())=>{env.$('import-file').files=[selected];env.$('import-eula').checked=true;return selected;};
   env.inputName=value=>{const input=env.$('import-name');input.value=value;const handler=input.oninput||input.events.get('input');assert.equal(typeof handler,'function','Project name requires an input handler');handler({target:input,currentTarget:input});};
   env.fireTimer=ms=>{const timer=[...timers.values()].find(value=>value.ms===ms);assert.ok(timer);timer.callback();};
+  env.refresh=async()=>{await env.$('import-refresh').onclick();await settle();};
+  env.track=async(job={})=>{await env.login();env.choose(file('Pack.zip',128));await env.submit();env.job={...env.job,...job};await env.refresh();};
   return env;
 }
 (async()=>{
@@ -58,9 +66,10 @@ function environment(){
     const env=environment();await settle();env.events.get('visibilitychange')();await env.submit();await settle();
     assert.equal(env.calls.length,0);assert.equal(env.intervals.size,0);assert.equal(env.$('import-panel').hidden,true);
   });
-  await test('login starts polling once and repeated authentication updates do not multiply timers',async()=>{
-    const env=environment();await env.login();env.panel.setAuthenticated(true);env.panel.setCsrf('updated');await settle();
-    assert.equal(env.intervals.size,1);assert.equal(env.calls.filter(c=>c.url==='/api/imports').length,1);assert.equal(env.$('import-panel').hidden,false);
+  await test('login only exposes the import button without opening a dialog or loading historical jobs',async()=>{
+    const env=environment();await env.login(false);env.panel.setAuthenticated(true);env.panel.setCsrf('updated');await settle();
+    assert.equal(env.intervals.size,0);assert.equal(env.calls.length,0);assert.equal(env.$('import-panel').hidden,false);assert.equal(env.$('import-dialog').open,false);
+    env.open();assert.equal(env.$('import-dialog').open,true);assert.equal(env.calls.length,0);assert.equal(env.$('import-detail').hidden,true);
   });
   await test('file, extension, size, project-name and EULA validation happen before upload',async()=>{
     const env=environment();await env.login();const count=env.calls.length;
@@ -191,19 +200,17 @@ function environment(){
     const count=env.calls.length;env.events.get('visibilitychange')();await settle();assert.equal(env.calls.length,count);
   });
   await test('task names and logs render literal text, mask local paths, and report useful analysis',async()=>{
-    const env=environment();env.job={...env.job,status:'testing',name:'<img src=x onerror=alert(1)>',log_tail:'Failed at D:\\MinecraftServer\\private\\server.jar',analysis:{minecraft:'1.20.1',loader_kind:'forge',loader_version:'47.3.12',removed_client_mods:['a.jar','b.jar']}};env.jobs=[env.job];
-    await env.login();await settle();
+    const env=environment();await env.track({status:'testing',name:'<img src=x onerror=alert(1)>',log_tail:'Failed at D:\\MinecraftServer\\private\\server.jar',analysis:{minecraft:'1.20.1',loader_kind:'forge',loader_version:'47.3.12',removed_client_mods:['a.jar','b.jar']}});
     assert.equal(env.$('import-detail-title').textContent,'<img src=x onerror=alert(1)>');assert.equal(env.$('import-log').textContent,'Failed at [本机路径已隐藏]');
     assert.ok(env.$('import-detail-analysis').textContent.includes('1.20.1')&&env.$('import-detail-analysis').textContent.includes('2 个'));
   });
   await test('ready job refreshes server list only once across repeated polls',async()=>{
-    const env=environment();env.job={...env.job,status:'ready',result:{name:'New Pack',port:25572,rcon_port:25592}};env.jobs=[env.job];await env.login();await settle();
+    const env=environment();await env.track({status:'ready',result:{name:'New Pack',port:25572,rcon_port:25592}});
     for(let i=0;i<3;i++){for(const timer of env.intervals.values())timer.callback();await settle();}
     assert.equal(env.readyRefreshes,1);assert.ok(env.$('import-detail-result').textContent.includes('25572'));assert.ok(env.$('import-detail-result').textContent.includes('25592'));
   });
   await test('packaging stage and launcher source format explain paired download preparation',async()=>{
-    const env=environment();env.job={...env.job,status:'preparing',stage:'packaging',analysis:{source_format:'Prism/MultiMC',minecraft:'1.20.1'},message:'正在整理下载文件'};env.jobs=[env.job];
-    await env.login();await settle();
+    const env=environment();await env.track({status:'preparing',stage:'packaging',analysis:{source_format:'Prism/MultiMC',minecraft:'1.20.1'},message:'正在整理下载文件'});
     assert.ok(env.$('import-detail-stage').textContent.includes('制作 CurseForge 客户端下载'));
     assert.ok(env.$('import-detail-analysis').textContent.includes('Prism/MultiMC'));
     assert.equal(env.$('import-detail-downloads').hidden,true);
@@ -211,10 +218,9 @@ function environment(){
     assert.equal(env.$('import-server-download').href,undefined);
   });
   await test('ready imports expose paired fixed endpoint ZIP links and accurate client validation scope',async()=>{
-    const env=environment();env.job={...env.job,status:'ready',result:{id:'new-pack',name:'New Pack',port:25572,rcon_port:25592,
+    const env=environment();await env.track({status:'ready',result:{id:'new-pack',name:'New Pack',port:25572,rcon_port:25592,
       client:{name:'<img src=x>',version:'1.2',size:1073741824,sha256:'a'.repeat(64),download_url:'/api/downloads/new-pack'},
-      server_download:{name:'New Server',version:'1.2',size:1048576,sha256:'b'.repeat(64),download_url:'/api/server-downloads/new-pack'}}};env.jobs=[env.job];
-    await env.login();await settle();
+      server_download:{name:'New Server',version:'1.2',size:1048576,sha256:'b'.repeat(64),download_url:'/api/server-downloads/new-pack'}}});
     assert.equal(env.$('import-detail-downloads').hidden,false);
     assert.equal(env.$('import-client-download').href,'/api/downloads/new-pack');
     assert.ok(!html.includes('id="import-server-download"'));
@@ -229,8 +235,7 @@ function environment(){
     assert.equal(env.$('import-download-info').textContent,'');
   });
   await test('paired download links reject external script query wrong-id and malformed metadata URLs',async()=>{
-    const env=environment();env.job={...env.job,status:'ready',result:{id:'new-pack',name:'Pack',port:25572,rcon_port:25592}};env.jobs=[env.job];
-    await env.login();await settle();
+    const env=environment();await env.track({status:'ready',result:{id:'new-pack',name:'Pack',port:25572,rcon_port:25592}});
     for(const url of ['https://example.invalid/file.zip','//example.invalid/file.zip','javascript:alert(1)','/api/downloads/other','/api/downloads/new-pack?token=x','/api/server-downloads/new-pack']){
       env.job={...env.job,result:{...env.job.result,client:{size:1024,download_url:url},server_download:{size:1024,download_url:url}}};env.jobs=[env.job];
       await env.$('import-refresh').onclick();await settle();
@@ -244,8 +249,7 @@ function environment(){
     assert.ok(!source.includes('/api/server-downloads/'));
   });
   await test('missing downloads and failed conversion show reasons without claiming client boot success',async()=>{
-    const env=environment();env.job={...env.job,status:'failed',stage:'analyzing',message:'实例只有配置或模组，缺少版本信息；加密或分卷压缩包不受支持。',log_tail:'Missing loader metadata'};env.jobs=[env.job];
-    await env.login();await settle();
+    const env=environment();await env.track({status:'failed',stage:'analyzing',message:'实例只有配置或模组，缺少版本信息；加密或分卷压缩包不受支持。',log_tail:'Missing loader metadata'});
     assert.ok(!env.$('import-detail-stage').textContent.includes('缺少版本信息'));
     assert.ok(!env.$('import-detail-stage').textContent.includes('加密或分卷'));
     assert.equal(env.$('import-detail-downloads').hidden,true);
@@ -256,38 +260,152 @@ function environment(){
   await test('historical terminal jobs never replay notices after login',async()=>{
     for(const status of ['ready','failed','interrupted']){
       const env=environment();env.job={...env.job,status,message:'OLD RESULT'};env.jobs=[env.job];
-      await env.login();assert.equal(env.$('notice-banner').hidden,true);
+      await env.login();assert.equal(env.$('notice-text').textContent,'');
       env.panel.setAuthenticated(false);await env.login();assert.equal(env.$('notice-banner').hidden,true);
+      assert.equal(env.calls.length,0);assert.equal(env.$('import-detail').hidden,true);
       assert.ok(!env.$('import-detail-stage').textContent.includes('OLD RESULT'));
     }
   });
   await test('observed completion shows once for three seconds and is not replayed by polling or relogin',async()=>{
     for(const status of ['ready','failed','interrupted']){
-      const env=environment();env.job={...env.job,status:'analyzing'};env.jobs=[env.job];await env.login();
+      const env=environment();await env.track({status:'analyzing'});
       env.job={...env.job,status,message:'NEW RESULT'};env.jobs=[env.job];
-      await env.$('import-refresh').onclick();await settle();
+      await env.refresh();
       assert.equal(env.$('notice-banner').hidden,false);assert.match(env.$('notice-text').textContent,/NEW RESULT/);
       env.fireTimer(3000);assert.equal(env.$('notice-banner').hidden,true);
-      await env.$('import-refresh').onclick();await settle();assert.equal(env.$('notice-banner').hidden,true);
+      await env.refresh();assert.equal(env.$('notice-banner').hidden,true);
       env.panel.setAuthenticated(false);await env.login();assert.equal(env.$('notice-banner').hidden,true);
     }
   });
   await test('background failure is reported once until recovery without persistent inline errors',async()=>{
-    const env=environment();await env.login();env.routes.set('/api/imports',()=>response({error:'fixture unavailable'},503));
+    const env=environment();await env.track();env.routes.set(`/api/imports/${ID}`,()=>response({error:'fixture unavailable'},503));
     await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);
     assert.equal(env.$('import-message').hidden,true);assert.equal(env.$('import-message').textContent,'');
     env.fireTimer(3000);await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,true);
-    env.routes.delete('/api/imports');await env.$('import-refresh').onclick();
-    env.routes.set('/api/imports',()=>response({error:'fixture unavailable'},503));
+    env.routes.delete(`/api/imports/${ID}`);await env.$('import-refresh').onclick();
+    env.routes.set(`/api/imports/${ID}`,()=>response({error:'fixture unavailable'},503));
     await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);
   });
   await test('expired session hides imports and does not retain confidential logs',async()=>{
-    const env=environment();await env.login();env.$('import-log').textContent='PRIVATE';env.routes.set('/api/imports',()=>response({error:'Login required'},401));
+    const env=environment();await env.track();env.$('import-log').textContent='PRIVATE';env.routes.set(`/api/imports/${ID}`,()=>response({error:'Login required'},401));
     await env.$('import-refresh').onclick();await settle();assert.equal(env.$('import-panel').hidden,true);assert.equal(env.$('import-log').textContent,'');assert.equal(env.intervals.size,0);
+  });
+  await test('anonymous callers cannot open or submit an import dialog even through its public handlers',async()=>{
+    const env=environment();assert.equal(env.open(),false);env.choose(file('Pack.zip',128));await env.submit();
+    assert.equal(env.$('import-dialog').open,false);assert.equal(env.calls.length,0);
+    await env.login(false);env.choose(file('Pack.zip',128));await env.submit();assert.equal(env.calls.length,0);
+  });
+  await test('each fresh dialog starts with empty progress logs form and downloads without historical requests',async()=>{
+    const env=environment();await env.login();env.choose();env.inputName('Pack 1.2 Forge47.3.12');
+    env.$('import-log').textContent='PREVIOUS_PRIVATE_LOG';env.$('import-progress').value=75;
+    env.$('import-upload-label').textContent='PREVIOUS_PROGRESS';env.$('import-file').value='previous.zip';
+    env.$('import-client-download').href='/api/downloads/old-pack';env.close();env.open();
+    assert.equal(env.$('import-dialog').open,true);assert.equal(env.$('import-file').value,'');
+    assert.equal(env.$('import-name').value,'');assert.equal(env.$('import-kind').value,'auto');assert.equal(env.$('import-eula').checked,false);
+    assert.equal(env.$('import-detail').hidden,true);assert.equal(env.$('import-upload').hidden,true);
+    assert.equal(env.$('import-refresh').hidden,true);assert.equal(env.$('import-log').textContent,'');
+    assert.equal(env.$('import-upload-label').textContent,'');assert.equal(env.$('import-progress').value,0);
+    assert.equal(env.$('import-client-download').href,undefined);assert.equal(env.calls.length,0);
+  });
+  await test('only the task created in the current dialog gets a three-second progress poll',async()=>{
+    const env=environment();env.jobs=[{id:'b'.repeat(32),status:'testing',log_tail:'UNRELATED_TASK'}];
+    await env.login();assert.equal(env.intervals.size,0);
+    env.choose(file('Pack.zip',128));await env.submit();await settle();
+    assert.equal(env.intervals.size,1);assert.equal([...env.intervals.values()][0].ms,3000);
+    env.job={...env.job,status:'testing',log_tail:'CURRENT_TASK'};
+    for(const timer of [...env.intervals.values()])timer.callback();await settle();
+    assert.equal(env.$('import-log').textContent,'CURRENT_TASK');
+    assert.equal(env.calls.filter(call=>call.url==='/api/imports'&&!call.options.method).length,0);
+    assert.ok(env.calls.filter(call=>!call.options.method).every(call=>call.url===`/api/imports/${ID}`));
+    assert.equal(env.$('import-upload').hidden,true,'Upload percentage is not retained during server preparation');
+  });
+  await test('closing a submitted task clears its progress and stops polling without cancelling the background job',async()=>{
+    const env=environment();await env.track({status:'testing',log_tail:'CURRENT_PRIVATE_LOG'});
+    assert.equal(env.intervals.size,1);const calls=env.calls.length;assert.equal(env.close(),true);
+    assert.equal(env.$('import-dialog').open,false);assert.equal(env.intervals.size,0);
+    assert.equal(env.$('import-log').textContent,'');assert.equal(env.$('import-detail').hidden,true);
+    env.events.get('visibilitychange')();await settle();assert.equal(env.calls.length,calls);
+    env.open();env.events.get('visibilitychange')();await settle();assert.equal(env.calls.length,calls);
+    assert.equal(env.$('import-detail').hidden,true);assert.equal(env.intervals.size,0);
+    assert.equal(env.calls.filter(call=>/cancel|stop|delete/.test(call.url)).length,0);
+  });
+  await test('Escape and close cannot discard bytes while a file upload is in flight',async()=>{
+    const env=environment();await env.login();env.choose(file('Pack.zip',128));const pending=deferred();
+    env.routes.set(`/api/imports/${ID}/upload`,()=>pending.promise);
+    const upload=env.submit();await settle();assert.equal(env.$('import-close').disabled,true);
+    assert.equal(env.close(),false);assert.equal(env.$('import-dialog').open,true);assert.match(env.$('notice-text').textContent,/上传/);
+    let prevented=false;env.$('import-dialog').oncancel({preventDefault(){prevented=true;}});
+    assert.equal(prevented,true);assert.equal(env.$('import-dialog').open,true);
+    pending.resolve(response({uploaded:128,job:{...env.job,uploaded:128}}));await upload;await settle();
+    assert.equal(env.$('import-close').disabled,false);assert.equal(env.close(),true);
+    assert.equal(env.calls.filter(call=>call.url.endsWith('/start')).length,1);
+  });
+  await test('Escape after submission behaves like closing a modal without a cancel request',async()=>{
+    const env=environment();await env.track();let prevented=false;
+    env.$('import-dialog').oncancel({preventDefault(){prevented=true;}});
+    assert.equal(prevented,true);assert.equal(env.$('import-dialog').open,false);assert.equal(env.intervals.size,0);
+    assert.equal(env.calls.filter(call=>/cancel|delete/.test(call.url)).length,0);
+  });
+  await test('terminal current tasks stop automatic polling while their readonly result remains available in that dialog',async()=>{
+    for(const status of ['ready','failed','interrupted']){
+      const env=environment();await env.track({status,log_tail:'FINAL_LOG'});
+      assert.equal(env.intervals.size,0);assert.equal(env.$('import-detail').hidden,false);
+      assert.equal(env.$('import-log').textContent,'FINAL_LOG');const calls=env.calls.length;
+      env.events.get('visibilitychange')();await settle();assert.equal(env.calls.length,calls);
+      env.close();env.open();assert.equal(env.$('import-detail').hidden,true);assert.equal(env.$('import-log').textContent,'');
+    }
+  });
+  await test('a late detail response cannot repopulate a closed or reopened dialog',async()=>{
+    const env=environment();await env.track();const pending=deferred();env.routes.set(`/api/imports/${ID}`,()=>pending.promise);
+    const refresh=env.refresh();await settle();env.close();env.open();
+    pending.resolve(response({job:{...env.job,status:'failed',log_tail:'STALE_PRIVATE_LOG'}}));await refresh;
+    assert.equal(env.$('import-log').textContent,'');assert.equal(env.$('import-detail').hidden,true);
+    assert.equal(env.$('notice-text').textContent.includes('STALE_PRIVATE_LOG'),false);assert.equal(env.intervals.size,0);
+  });
+  await test('a previous request cannot overwrite a newly submitted task even if the returned task ID is reused',async()=>{
+    const env=environment();await env.track();const pending=deferred();env.routes.set(`/api/imports/${ID}`,()=>pending.promise);
+    const stale=env.refresh();await settle();env.close();env.open();env.routes.delete(`/api/imports/${ID}`);
+    env.choose(file('Fresh.zip',128));await env.submit();env.job={...env.job,status:'testing',log_tail:'FRESH_TASK'};await env.refresh();
+    pending.resolve(response({job:{...env.job,status:'failed',log_tail:'OLD_TASK'}}));await stale;
+    assert.equal(env.$('import-log').textContent,'FRESH_TASK');assert.equal(env.intervals.size,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/imports'&&call.options.method==='POST').length,2);
+  });
+  await test('a mismatched server response task ID never displays another task progress or logs',async()=>{
+    const env=environment();await env.track({log_tail:'CURRENT_TASK'});
+    env.routes.set(`/api/imports/${ID}`,()=>response({job:{...env.job,id:'b'.repeat(32),log_tail:'OTHER_TASK'}}));
+    await env.refresh();assert.equal(env.$('import-log').textContent,'CURRENT_TASK');assert.match(env.$('notice-text').textContent,/任务编号/);
+  });
+  await test('logout closes the current modal and signing in again does not restore the submitted task',async()=>{
+    const env=environment();await env.track({log_tail:'PRIVATE_TASK'});env.panel.setAuthenticated(false);
+    assert.equal(env.$('import-dialog').open,false);assert.equal(env.intervals.size,0);
+    const calls=env.calls.length;await env.login(false);assert.equal(env.$('import-dialog').open,false);
+    env.open();assert.equal(env.$('import-detail').hidden,true);assert.equal(env.$('import-log').textContent,'');
+    assert.equal(env.calls.length,calls);assert.equal(env.intervals.size,0);
+  });
+  await test('successful task creation switches to task-only content while rejected creation leaves a retryable form',async()=>{
+    const env=environment();await env.login();env.choose(file('Pack.zip',128));
+    assert.equal(env.$('import-form').hidden,false);assert.equal(env.$('import-dialog').getAttribute('data-task'),null);
+    const chunk=deferred();env.routes.set(`/api/imports/${ID}/upload`,()=>chunk.promise);
+    const pending=env.submit();await settle();
+    assert.equal(env.$('import-form').hidden,true);assert.equal(env.$('import-dialog').getAttribute('data-task'),'true');
+    assert.equal(env.$('import-upload').hidden,false);assert.equal(env.$('import-detail').hidden,false);
+    chunk.resolve(response({uploaded:128,job:{...env.job,uploaded:128}}));await pending;await settle();
+    env.close();env.open();assert.equal(env.$('import-form').hidden,false);
+    assert.equal(env.$('import-dialog').getAttribute('data-task'),null);assert.equal(env.$('import-file').files.length,0);
+    assert.equal(env.$('import-log').textContent,'');assert.equal(env.$('import-detail').hidden,true);
+    env.choose(file('Retry.zip',128));env.routes.set('/api/imports',()=>response({error:'fixture create rejected'},400));
+    await env.submit();assert.equal(env.$('import-form').hidden,false);
+    assert.equal(env.$('import-dialog').getAttribute('data-task'),null);assert.equal(env.$('import-submit').disabled,false);
+    assert.equal(env.$('import-file').files.length,1);assert.match(env.$('notice-text').textContent,/fixture create rejected/);
+    env.routes.delete('/api/imports');env.routes.delete(`/api/imports/${ID}/upload`);await env.submit();
+    assert.equal(env.$('import-form').hidden,true);assert.equal(env.$('import-dialog').getAttribute('data-task'),'true');
+    assert.equal(env.calls.filter(call=>call.url.endsWith('/start')).length,2);
   });
   assert.ok(html.includes('accept=".zip,.mrpack,.7z,.rar,.tar,.tar.gz,.tgz"')&&html.includes('Minecraft EULA')&&html.includes('隔离开服测试'));
   for(const launcher of ['CurseForge','Modrinth','Prism','MultiMC','HMCL','PCL'])assert.ok(html.includes(launcher));
   assert.ok(html.includes('暂不支持加密或分卷')&&html.includes('无法转换时会显示原因'));
   assert.ok(!/contenteditable|<textarea|id="command"/.test(html));
+  assert.ok(html.includes('id="import-dialog"')&&html.includes('id="import-open"')&&html.includes('id="import-close"'));
+  assert.ok(!html.includes('id="import-jobs"')&&!html.includes('id="import-empty"'));
   console.log(`${passed} import UI behavior tests passed; no real uploads, server processes or RCON traffic`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

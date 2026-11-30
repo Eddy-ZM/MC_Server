@@ -14,6 +14,7 @@ import zipfile
 
 from pack_analysis import PackError, inspect_mods, _archive_path
 from bundled_mods import content_sources, resolve_references, matches_file
+from pack_compatibility import apply_server_fixes
 
 OFFICIAL_HOSTS = {'piston-meta.mojang.com','piston-data.mojang.com','launchermeta.mojang.com',
                   'launcher.mojang.com','libraries.minecraft.net','resources.download.minecraft.net',
@@ -330,6 +331,7 @@ def prepare_pack(analysis,extracted,destination,cache,notify):
         server_overrides=manifest_root/'server-overrides'
         if server_overrides.is_dir():copy_content(server_overrides,destination)
     materialize_manifest(analysis,extracted,destination,cache,notify)
+    fixes=apply_server_fixes(analysis,destination,cache,notify)
     mods=inspect_mods(destination)
     removed=[]
     for value in mods.get('server_excluded',mods.get('client_only',[])):
@@ -341,4 +343,4 @@ def prepare_pack(analysis,extracted,destination,cache,notify):
         removed.append(relative.as_posix())
     (destination/'eula.txt').write_text('eula=true\n','ascii')
     return {'java':str(java),'java_major':analysis['java_major'],'arguments':plan['args'],
-            'removed_client_mods':removed,'warnings':mods.get('warnings',[])}
+            'removed_client_mods':removed,'compatibility_fixes':fixes,'warnings':mods.get('warnings',[])+fixes}

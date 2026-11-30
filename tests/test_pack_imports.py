@@ -257,6 +257,27 @@ class ImportTests(unittest.TestCase):
         profile.assert_not_called()
         self.assertFalse(imports._PIPELINE.locked())
 
+    def test_worker_startup_crash_reports_the_specific_mod_before_generic_timeout(self):
+        key = self.queued()
+        reason = '服务端启动异常：Caught exception from Tombstone (tombstone)；java.lang.NoClassDefFoundError: net/minecraft/client/multiplayer/WorldClient'
+        _,run,profile = self.worker(key,outcome={'passed':False,'timed_out':True,
+            'startup_failure':reason,'log_tail':'Fatal startup stack retained'})
+        job = self.service.get(key)[1]['job']
+        self.assertEqual(job['status'],'failed');self.assertIn('Tombstone',job['message'])
+        self.assertIn('WorldClient',job['message']);self.assertNotIn('测试超时',job['message'])
+        self.assertIn('Fatal startup stack retained',job['log_tail'])
+        self.assertEqual(self.manager.added,[]);run.assert_called_once();profile.assert_not_called()
+        self.assertFalse(imports._PIPELINE.locked())
+
+    def test_worker_startup_failure_uses_existing_private_data_redaction(self):
+        key = self.queued()
+        reason = '服务端启动异常：Caught exception from Example；password=fixture-password-value D:\\Private\\mod.jar'
+        self.worker(key,outcome={'passed':False,'timed_out':False,'startup_failure':reason,'log_tail':''})
+        job = self.service.get(key)[1]['job']
+        text = json.dumps(job,ensure_ascii=False)
+        self.assertNotIn('fixture-password-value',text);self.assertNotIn('D:\\Private',text)
+        self.assertIn('[已隐藏]',job['message']);self.assertIn('[本机路径]',job['message'])
+
     def test_prepare_failure_does_not_run_uploaded_code_or_register(self):
         key = self.queued()
         _, run, profile = self.worker(key, prepare_error=PackError('Cannot prepare fixture'))
