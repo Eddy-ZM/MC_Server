@@ -10,6 +10,7 @@
   const actions = Object.keys(names);
   let authenticated=false, identity=null, role=null, selected=null, generation=0, loadVersion=0;
   let snapshot=null, loading=false, mutation=false, action='', timer=null, statusKnown=false;
+  let currentTask=null;
   let servers=new Map();
   let hooks={request:null,onBusyChange(){},onUnauthorized(){},refreshStatus(){},isBlocked(){return false;}};
 
@@ -23,7 +24,7 @@
     if (text) window.PanelNotice.show(publicText(text,'入口操作暂时无法完成。'),{kind,key});
   }
   function pending() { return Boolean(snapshot && ['checking','preparing'].includes(snapshot.status)); }
-  function busy() { return mutation || Boolean(dialog.open && pending()); }
+  function busy() { return mutation || Boolean(dialog.open && (pending() || currentTask)); }
   function active(version,id) { return authenticated && dialog.open && generation===version && selected===id; }
   function admin() { return authenticated && role==='admin' && snapshot && snapshot.is_admin===true; }
   function stopped() {
@@ -32,7 +33,7 @@
       ['stopped','ended'].includes(server.state) && !(plan && ['scheduled','stopping'].includes(plan.status)));
   }
   function allowed(name) {
-    if (!actions.includes(name) || !admin() || !statusKnown || loading || mutation || pending() || hooks.isBlocked()) return false;
+    if (!actions.includes(name) || !admin() || !statusKnown || loading || mutation || pending() || currentTask || hooks.isBlocked()) return false;
     if (name==='check') return true;
     return Boolean(stopped() && snapshot['can_'+name]===true);
   }
@@ -42,14 +43,16 @@
     for (const name of actions) {
       const button=$('gateway-'+name);
       button.hidden=!admin();button.disabled=!allowed(name);
-      button.textContent=mutation && action===name ? name==='remove'?'正在备份…':'正在提交…' : names[name];
+      button.textContent=(mutation && action===name) || (currentTask && currentTask.name===name)
+        ? name==='check'?'正在检查适配…':name==='remove'?'正在备份…':mutation?'正在提交…':'正在准备…' : names[name];
     }
     $('gateway-loading').hidden=!loading;
   }
   function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
   function clear() {
-    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;
+    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;currentTask=null;
     $('gateway-title').textContent='存档入口';$('gateway-status').textContent='';$('gateway-reason').textContent='';
+    $('gateway-status').dataset.state='';$('gateway-reason').dataset.state='';
     $('gateway-address').textContent='';$('gateway-address-section').hidden=true;
     $('gateway-plan').replaceChildren();$('gateway-warnings').replaceChildren();$('gateway-world-list').replaceChildren();
     $('gateway-progress-section').hidden=true;$('gateway-progress-label').textContent='';$('gateway-progress').value=0;
@@ -62,11 +65,31 @@
     const version=generation,id=selected;
     timer=window.setTimeout(()=>{timer=null;if(active(version,id))void refresh();},3000);
   }
+  function observeCurrentTask(data) {
+    if(!currentTask || !currentTask.accepted)return;
+    if(['checking','preparing'].includes(data.status))return;
+    const name=currentTask.name;
+    if(['failed','blocked'].includes(data.status)){
+      currentTask=null;
+      const reason=publicText(data.reason,'').trim() || '请联系主机管理员检查具体原因。';
+      say(/^(?:准备失败|适配检查失败|适配检查未通过)[:：]/.test(reason)
+        ? reason : (name==='check'?'适配检查未通过：':'准备失败：')+reason);
+    }else if(name==='check'){
+      currentTask=null;
+      if(data.can_prepare===true || ['prepared','enabled','running'].includes(data.status)){
+        say(publicText(data.reason,'') || (data.can_prepare===true?'适配检查完成，可以准备组件和存档副本。':'适配检查完成，已准备的入口副本已保留。'),'success');
+      }else say('适配检查完成，暂时无法准备入口。'+publicText(data.reason,''));
+    }else if(['prepared','enabled','running'].includes(data.status)){
+      currentTask=null;
+      say(data.runtime_verified===true?'组件和存档副本已准备。':'组件和存档副本已准备；还需实际客户端登录及选档验收。','success');
+    }
+  }
   function render(data) {
     if (!data || data.id!==selected || !Object.hasOwn(labels,data.status) || typeof data.enabled!=='boolean')
       throw new Error('入口状态暂不可用，请刷新后重试。');
     const wasBusy=busy();snapshot=data;
     $('gateway-status').textContent=labels[data.status];
+    $('gateway-status').dataset.state=data.status;$('gateway-reason').dataset.state=data.status;
     $('gateway-reason').textContent=publicText(data.reason,'入口状态需由主机管理员检查。');
     const address=typeof data.public_address==='string'?data.public_address:'';
     const addressMatch=/^(?:[A-Za-z0-9][A-Za-z0-9.-]{0,250}|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$/.exec(address);
@@ -104,7 +127,7 @@
       state.textContent=(states[world.state]||'状态待确认')+(count===null?'':' · '+count+' 人');
       row.append(title,state);$('gateway-world-list').append(row);
     }
-    updateControls();if(wasBusy!==busy())hooks.onBusyChange();
+    observeCurrentTask(data);updateControls();if(wasBusy!==busy())hooks.onBusyChange();
   }
   async function refresh() {
     if(!authenticated || !dialog.open || !selected || loading || mutation || !hooks.request)return;
@@ -132,13 +155,22 @@
   async function perform(name) {
     if(!allowed(name))return;
     const prompt=confirmation(name);if(prompt && !window.confirm(prompt))return;
-    const version=generation,id=selected;mutation=true;action=name;clearTimer();hooks.onBusyChange();updateControls();
+    const version=generation,id=selected;mutation=true;action=name;
+    if(name==='check' || name==='prepare'){
+      currentTask={name,accepted:false};
+      say(name==='check'?'正在检查适配，请稍候…':'正在提交准备任务，请稍候…','info');
+    }
+    clearTimer();hooks.onBusyChange();updateControls();
     try {
       const result=await hooks.request('/api/servers/'+id+'/gateway/'+name,{},120000);
       if(!active(version,id))return;
-      say(result.message||'入口操作已提交。','success');
+      if(currentTask){
+        currentTask.accepted=true;
+        if(name==='prepare')say('准备任务已提交，正在准备组件和存档副本…','info');
+      }else say(result.message||'入口操作已提交。','success');
     }catch(error){
       if(!active(version,id))return;
+      currentTask=null;
       if(error.status===401){hooks.onUnauthorized();close();}
       else say(error.timeout?'请求超时，结果暂时未知。请刷新入口状态核实，请勿重复提交。':error.message||'入口操作未完成。');
     }finally{

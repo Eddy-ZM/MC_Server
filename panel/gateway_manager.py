@@ -272,7 +272,9 @@ class GatewayManager:
                     self.groups[key].update(status='blocked',reason='；'.join(plan.get('reasons',[])) or '此版本尚无已验证的适配组件')
                     self._save();return
                 if action=='check':
-                    self.groups[key].update(status='prepared' if self.groups[key].get('manifest_sha256') else 'unprepared',reason='适配组件可准备；尚未执行实际客户端转服验收。',progress={})
+                    prepared=bool(self.groups[key].get('manifest_sha256'))
+                    self.groups[key].update(status='prepared' if prepared else 'unprepared',
+                        reason='适配检查通过，已准备的入口副本已保留。' if prepared else '适配检查通过，可以准备组件和存档副本。',progress={})
                     self._save();return
             self._progress(key,'components','正在获取并验证固定版本组件')
             provisioned=module.provision(plan,self.cache,notify=lambda message:self._progress(key,'components',str(message)))
@@ -299,12 +301,30 @@ class GatewayManager:
                                         progress={},runtime_verified=False,used=False,
                                         reason='独立副本已准备，需实际正版客户端验证登录与选档。')
                 self._save()
-        except Exception:
+        except Exception as error:
             LOG.exception('Gateway preparation failed id=%s',key)
             with self.lock:
-                self.groups[key].update(status='failed',reason='入口准备未完成，原服和原存档未改动；请在主机检查组件日志。',progress={})
+                self.groups[key].update(status='failed',reason=self._preparation_error(key,action,error),progress={})
                 try:self._save()
                 except Exception:LOG.exception('Gateway preparation error state could not be saved')
+
+    def _preparation_error(self,key,action,error):
+        """Publish curated domain errors, never raw filesystem/network traces."""
+        from gateway_components import ComponentError
+        from gateway_instances import InstanceError
+        from world_store import WorldError
+        text='操作未完成，请重试或联系主机管理员检查。'
+        if isinstance(error,(GatewayError,ComponentError,InstanceError,WorldError)):
+            candidate=str(error)
+            group=self.groups.get(key,{})
+            private=[group.get('control_secret'),group.get('forwarding_secret')]
+            if (0<len(candidate)<=350 and not re.search(r'[\x00-\x1f\x7f]|[A-Za-z]:[\\/]|\\\\|(?:password|secret|token|api[_-]?key)\s*[:=]',candidate,re.I)
+                    and not any(value and value in candidate for value in private)):
+                text=candidate
+        elif isinstance(error,TimeoutError):text='操作超时，请检查主机网络和磁盘后重试。'
+        elif isinstance(error,PermissionError):text='主机无法读取或写入入口文件，请检查权限及文件占用。'
+        elif isinstance(error,OSError):text='读取、复制或下载未完成，请检查主机网络、磁盘及文件占用后重试。'
+        return ('适配检查失败：' if action=='check' else '准备失败：')+text
 
     def _proxy_java(self):
         candidates=[]

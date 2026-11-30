@@ -5,6 +5,7 @@
 #gateway-close{flex:0 0 auto;padding:8px 14px;font-size:14px}
 .gateway-help,#gateway-reason,#gateway-loading,#gateway-progress-label{font-size:14px;line-height:1.7;color:#61705e;overflow-wrap:anywhere}
 #gateway-status{font-size:16px;font-weight:600;margin:14px 0 6px}
+#gateway-status[data-state="failed"],#gateway-status[data-state="blocked"],#gateway-reason[data-state="failed"],#gateway-reason[data-state="blocked"]{color:#a92e2e}
 #gateway-address-section{padding:12px;background:#f3f6f0;border-radius:8px;margin:14px 0;font-size:14px}
 #gateway-address{display:block;margin-top:5px;font:inherit;font-weight:600;overflow-wrap:anywhere;user-select:all}
 .gateway-toolbar{display:flex;justify-content:flex-end;margin:12px 0}

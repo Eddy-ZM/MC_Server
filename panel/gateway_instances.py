@@ -280,7 +280,8 @@ def detect_launch_plan(entry, facts):
 
 
 def _components(components):
-    if not isinstance(components,dict) or not re.fullmatch('[a-z0-9-]{1,100}',str(components.get('adapter_id',''))):
+    adapter=components.get('adapter_id') if isinstance(components,dict) else None
+    if not isinstance(adapter,str) or len(adapter)>100 or not re.fullmatch(r'[a-z0-9]+(?:[-.][a-z0-9]+)*',adapter):
         raise InstanceError('入口适配组件记录无效')
     forwarding=components.get('forwarding')
     if forwarding not in {'modern','legacy'}:raise InstanceError('入口缺少可用身份转发方式')

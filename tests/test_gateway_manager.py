@@ -180,6 +180,24 @@ class GatewayManagerTests(unittest.TestCase):
         self.assertFalse(group['enabled'])
         self.assertEqual(self.fixture.snapshot_files(self.fixture.source),original)
 
+    def test_preparation_reports_safe_domain_failure_in_snapshot(self):
+        self.component.provision.side_effect=gateway_components.ComponentError('组件完整性校验失败')
+        self.gateway._prepare_job(self.entry,'prepare')
+        self.assertEqual(self.group['status'],'failed')
+        self.assertEqual(self.gateway.snapshot('first',is_admin=True)['reason'],'准备失败：组件完整性校验失败')
+
+    def test_preparation_never_publishes_raw_paths_or_secrets(self):
+        for error in (OSError(str(self.root/'private-file')),gateway_components.ComponentError('private '+str(self.root)),
+                      gateway_components.ComponentError('secret='+self.group['control_secret'])):
+            text=self.gateway._preparation_error('first','prepare',error)
+            self.assertTrue(text.startswith('准备失败：'))
+            self.assertNotIn(str(self.root),text);self.assertNotIn(self.group['control_secret'],text)
+
+    def test_check_has_explicit_pass_message_and_preserves_prepared_state(self):
+        self.gateway._prepare_job(self.entry,'check')
+        self.assertEqual(self.group['status'],'prepared')
+        self.assertEqual(self.group['reason'],'适配检查通过，已准备的入口副本已保留。')
+
     def test_pid_reuse_and_unverifiable_process_identity_are_not_live(self):
         record=self.process_record()
         process=mock.MagicMock()
