@@ -3,6 +3,7 @@ __pycache__/
 vendor/
 .venv/
 config.json
+users.json
 worker-config.json
 state.json
 shutdowns.json

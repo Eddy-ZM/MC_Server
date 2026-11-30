@@ -17,6 +17,11 @@ jobs:
       - name: Python tests
         shell: pwsh
         run: |
+          # Runner TEMP may contain an 8.3 alias. Path-containment checks require
+          # the literal canonical directory, just like production installations.
+          $env:TEMP = 'C:\mc-panel-test-temp'
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
           $env:PYTHONPATH = (Join-Path $PWD 'panel')
           python -m unittest discover -s tests -p 'test_*.py' -q
       - name: Frontend tests

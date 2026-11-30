@@ -21,6 +21,9 @@ from downloads import DownloadCatalog
 from external import ExternalDiscovery, canonical, psutil
 from rcon_shutdown import ShutdownScheduler
 from lifecycle import descendants, infer_finished
+from users import UserStore
+from player_identity import creator_from_logs
+from log_encoding import decode_log_bytes
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -312,16 +315,16 @@ class Manager:
             try:
                 with path.open('rb') as source:
                     stat = os.fstat(source.fileno())
-                    offset = max(0, stat.st_size - MAX_LOG_BYTES)
+                    header = source.read(3)
+                    encoding = 'utf-16-le' if header.startswith(b'\xff\xfe') else 'utf-16-be' if header.startswith(b'\xfe\xff') else None
+                    tail_bytes = MAX_LOG_BYTES - len(header)
+                    offset = max(0, stat.st_size - tail_bytes)
                     source.seek(offset)
-                    raw = source.read(MAX_LOG_BYTES)
+                    raw = source.read(tail_bytes)
             except FileNotFoundError:
                 return 200, result
-            if offset:
-                # Do not expose the suffix of a credential on a truncated first line.
-                separator = raw.find(b'\n')
-                raw = raw[separator + 1:] if separator >= 0 else b''
-            decoded = raw.decode('utf-8-sig', errors='replace')
+            # A tail may begin inside a Chinese character or a credential.
+            decoded = decode_log_bytes(raw, encoding_hint=encoding, start_truncated=bool(offset))
             lines = decoded.splitlines()
             result.update(exists=True, updated_at=stat.st_mtime,
                           truncated=bool(offset or len(lines) > MAX_LOG_LINES),
@@ -482,6 +485,10 @@ class Application:
     def __init__(self, config, manager):
         self.config, self.manager = config, manager
         self.sessions = {}
+        self.users = UserStore(config.get('users_path', BASE/'users.json')) if config.get('users_required') or config.get('users_path') else None
+        if self.users:
+            # Invalid or missing account data must prevent an insecure fallback.
+            self.users.public_list()
         self.downloads = DownloadCatalog()
         self.shutdowns = ShutdownScheduler(manager,manager.state_path.parent/'shutdowns.json')
         self._imports = None
@@ -518,20 +525,36 @@ class Application:
         with self.lock:
             now = time.time()
             self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
-            return self.sessions.get(token)
+            session = self.sessions.get(token)
+            if session and self.users:
+                user = self.users.get(session['user_id'])
+                if user is None:
+                    self.sessions.pop(token, None)
+                    return None
+                session['user'] = user
+            return session
 
-    def login(self, ip, password):
+    def login(self, ip, password, username=None):
         with self.lock:
             now = time.time()
-            expected = self.config['password_hash']
-            actual = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), bytes.fromhex(self.config['salt']), 600000).hex()
-            if not hmac.compare_digest(expected, actual):
+            user = None
+            if self.users:
+                user = self.users.authenticate(username, password)
+                valid = user is not None
+            else:
+                # Compatibility for explicitly configured legacy installations.
+                expected = self.config['password_hash']
+                actual = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), bytes.fromhex(self.config['salt']), 600000).hex()
+                valid = hmac.compare_digest(expected, actual)
+            if not valid:
                 return 401, None, None
             self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
             if len(self.sessions) >= 100:
                 return 503, None, None
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             self.sessions[token] = {'csrf': csrf, 'expires': now + 8 * 3600}
+            if user:
+                self.sessions[token].update(user_id=user['id'], user=user)
             return 200, token, csrf
 
 
@@ -587,6 +610,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in self.app.assets:
             kind, data = self.app.assets[self.path]
             return self.respond(200, data, kind)
+        if self.path == '/api/users':
+            session = self.app.get_session(self.headers.get('Cookie'))
+            admin = bool(session and session.get('user', {}).get('role') == 'admin')
+            return self.respond(200, {'users': self.app.users.public_list(admin=admin) if self.app.users else []})
         import_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})', self.path)
         if self.path == '/api/imports' or import_match:
             if not self.app.get_session(self.headers.get('Cookie')):
@@ -623,7 +650,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     server['can_start']=False
                     server['can_stop']=False
                 servers.append(server)
-            return self.respond(200, {'csrf': session['csrf'], 'servers': servers})
+            return self.respond(200, {'csrf': session['csrf'], 'servers': servers, 'user': session.get('user')})
         self.respond(404, {'error': '页面不存在'})
 
     def do_HEAD(self):
@@ -673,17 +700,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, OSError):
             return self.respond(400, {'error': '请求格式不正确'})
         if self.path == '/api/login':
-            if set(payload) != {'password'} or not isinstance(payload['password'], str) or len(payload['password']) > 128:
+            expected_fields = {'username', 'password'} if self.app.users else {'password'}
+            if (set(payload) != expected_fields or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
+                    self.app.users and (not isinstance(payload.get('username'), str) or not re.fullmatch(r'[A-Za-z0-9_]{3,16}', payload['username']))):
                 return self.respond(400, {'error': '请求格式不正确'})
-            code, token, csrf = self.app.login(self.client_address[0], payload['password'])
+            code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'))
             if code != 200:
-                return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '密码不正确'})
-            return self.respond(200, {'csrf': csrf}, cookie=f'__Host-mcstart={token}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict')
+                return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '用户名或密码不正确'})
+            return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict')
         session = self.app.get_session(self.headers.get('Cookie'))
         if not session:
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        if self.path in {'/api/users', '/api/users/delete'}:
+            if not self.app.users or session.get('user', {}).get('role') != 'admin':
+                return self.respond(403, {'error': '只有 Admin 可以管理用户'})
+            try:
+                if self.path == '/api/users':
+                    if set(payload) not in ({'username', 'password', 'minecraft_name'}, {'username', 'password'}):
+                        return self.respond(400, {'error': '请求格式不正确'})
+                    user = self.app.users.create(payload['username'], payload['password'], payload.get('minecraft_name'))
+                    return self.respond(201, {'user': user})
+                if set(payload) != {'id'} or not isinstance(payload['id'], str):
+                    return self.respond(400, {'error': '请求格式不正确'})
+                self.app.users.delete(payload['id'])
+                with self.app.lock:
+                    self.app.sessions = {key: value for key, value in self.app.sessions.items() if value.get('user_id') != payload['id']}
+                return self.respond(200, {'message': '用户已删除'})
+            except ValueError as error:
+                return self.respond(400, {'error': str(error)})
+            except OSError:
+                return self.respond(500, {'error': '用户数据暂时无法保存'})
         import_start = re.fullmatch(r'/api/imports/([a-f0-9]{32})/start', self.path)
         if self.path == '/api/imports' or import_start:
             if ((import_start and payload != {}) or
@@ -693,7 +741,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if import_start:
                     code, result = self.app.imports.start(import_start.group(1))
                 else:
-                    code, result = self.app.imports.create(payload)
+                    if self.app.users:
+                        try:
+                            creator = creator_from_logs(session['user'], self.app.manager.servers.values())
+                        except ValueError as error:
+                            return self.respond(422, {'error': str(error)})
+                        code, result = self.app.imports.create(payload, creator=creator)
+                    else:
+                        code, result = self.app.imports.create(payload)
             except Exception:
                 return self.respond(500, {'error': '整合包处理暂时失败，请稍后重试。'})
             return self.respond(code, result)
@@ -772,6 +827,8 @@ def main():
         synchronize_inventory(manager, BASE/'config.json', BASE/'inventory-report.json')
     except Exception:
         LOG.exception('Startup server directory discovery failed; existing entries retained')
+    from fleet_policy import enforce_fleet_whitelists
+    enforce_fleet_whitelists(manager, BASE/'backups')
     app = Application(config, manager)
     scheduler_stop=threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

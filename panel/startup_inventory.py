@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from server_inventory import discover_servers
+from access_policy import ACCESS_PROPERTIES
 
 LOG=logging.getLogger('mc-start')
 
@@ -84,7 +85,8 @@ def synchronize_inventory(manager, config_path, report_path):
                 backup.mkdir(parents=True,exist_ok=True)
                 (backup/'config.json').write_bytes(config_path.read_bytes())
             replacement=set_properties(original,{'online-mode':b'true','enable-rcon':b'true',
-                'rcon.port':str(entry['port']+20).encode(),'rcon.password':credential})
+                'rcon.port':str(entry['port']+20).encode(),'rcon.password':credential,
+                **{key:value.encode('ascii') for key,value in ACCESS_PROPERTIES.items()}})
             if replacement!=original:
                 destination=backup/Path(relative)/'server.properties'
                 destination.parent.mkdir(parents=True,exist_ok=True)
@@ -93,7 +95,7 @@ def synchronize_inventory(manager, config_path, report_path):
                 atomic_bytes(path,replacement);changed=True
             manager.add_server(entry,config_path,allow_shared_port=True)
             report['added'].append({'id':entry['id'],'name':entry['name'],'directory':relative,'port':entry['port'],
-                                    'rcon_port':entry['port']+20,'online_mode':True})
+                                    'rcon_port':entry['port']+20,'online_mode':True,'white_list':True})
             LOG.info('Registered manually added server id=%s port=%s',entry['id'],entry['port'])
         except Exception as error:
             if changed and path is not None and original is not None:

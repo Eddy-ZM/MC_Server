@@ -1,6 +1,7 @@
 #requires -Version 7.2
 param(
     [Parameter(Mandatory)][string]$TailscaleAddress,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_]{3,16}$')][string]$AdminMinecraftName,
     [string]$PanelRoot='D:\MinecraftStartPanel',
     [string]$ServerRoot='D:\MinecraftServer',
     [int]$Port=8765
@@ -22,14 +23,18 @@ foreach($name in @('setup-import-worker.ps1','enable-import-auth-admin.ps1','imp
     $scriptSource=Join-Path $PSScriptRoot $name
     [IO.File]::WriteAllText((Join-Path $PanelRoot $name),[IO.File]::ReadAllText($scriptSource).Replace('100.100.100.100',$TailscaleAddress))
 }
-$secure=Read-Host 'Create website access password' -AsSecureString
+$secure=Read-Host 'Create Admin password' -AsSecureString
 $pointer=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try {
     $password=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
     if($password.Length -lt 12){throw 'Use at least 12 characters'}
     $salt=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     $hash=[Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2([Text.Encoding]::UTF8.GetBytes($password),$salt,600000,[Security.Cryptography.HashAlgorithmName]::SHA256,32)
-    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);salt=[Convert]::ToHexString($salt).ToLowerInvariant();password_hash=[Convert]::ToHexString($hash).ToLowerInvariant();servers=@()}
+    $saltHex=[Convert]::ToHexString($salt).ToLowerInvariant()
+    $hashHex=[Convert]::ToHexString($hash).ToLowerInvariant()
+    $accounts=[ordered]@{version=1;users=@([ordered]@{id=[Guid]::NewGuid().ToString('N');username='Admin';minecraft_name=$AdminMinecraftName;role='admin';algorithm='pbkdf2-sha256';iterations=600000;salt=$saltHex;password_hash=$hashHex})}
+    $accounts | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'users.json') -Encoding UTF8
+    $config=[ordered]@{server_root=$ServerRoot;port=$Port;subnet='100.64.0.0/10';bind_addresses=@('127.0.0.1',$TailscaleAddress);users_required=$true;servers=@()}
     $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $PanelRoot 'config.json') -Encoding UTF8
 } finally {[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer);$password=$null}
 $rsa=[Security.Cryptography.RSA]::Create(3072)

@@ -34,6 +34,8 @@ class StartupInventoryTests(test_panel.Fixture):
         self.assertIn('online-mode=true',text);self.assertIn('enable-rcon=true',text)
         self.assertIn('rcon.port=25592',text);self.assertIn('motd=unchanged',text)
         self.assertIn('rcon.password=fixture-private-value',text)
+        self.assertIn('white-list=true',text);self.assertIn('enforce-whitelist=true',text)
+        self.assertIn('op-permission-level=4',text)
         self.assertNotIn('fixture-private-value',json.dumps(result))
         self.assertNotIn('fixture-private-value',self.report.read_text())
         self.popen.assert_not_called()

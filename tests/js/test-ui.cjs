@@ -21,6 +21,7 @@ class Element {
   removeAttribute(name) { delete this[name]; }
   showModal() { this.open = true; this.showCount++; }
   close() { this.open = false; }
+  focus() {}
   set innerHTML(value) { throw new Error('Untrusted HTML rendering is forbidden'); }
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -29,9 +30,10 @@ function deferred() { let resolve, reject; const promise = new Promise((yes, no)
 function makeEnvironment(login = true) {
   const elements = new Map(), events = new Map(), timers = new Map(), intervals = [], calls = [], confirms = [];
   const server = (id, can = true, state = 'stopped') => ({id, name: id === 'first' ? 'First Server' : 'Second Server', port: 25565, state, label: state === 'ended' ? '已结束' : state, can_start: can});
-  const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, servers: [server('first'), server('second')], routes: new Map()};
+  const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, user:{id:'player',username:'Player',role:'user'}, users:[{id:'player',username:'Player'}], servers: [server('first'), server('second')], routes: new Map()};
   const document = {hidden: false, getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); }, createElement(tag) { return new Element(tag); }, addEventListener(name, callback) { events.set(name, callback); }};
   document.getElementById('login-form').append(new Element('button'));
+  document.getElementById('new-user-form').append(new Element('button'));
   let nextTimer = 0;
   const context = vm.createContext({document, window: {confirm(text) { confirms.push(text); return env.confirmValue; }}, AbortController,
     setTimeout(callback, milliseconds) { const id = ++nextTimer; timers.set(id, {callback, milliseconds}); return id; },
@@ -39,8 +41,9 @@ function makeEnvironment(login = true) {
     fetch: async (url, options) => {
       calls.push({url, options});
       if (env.routes.has(url)) return env.routes.get(url)(options);
-      if (url === '/api/status') return response({csrf: 'csrf-fixture', servers: env.servers});
-      if (url === '/api/login') return response({csrf: 'csrf-fixture'});
+      if (url === '/api/users') return response({users: env.users});
+      if (url === '/api/status') return response({csrf: 'csrf-fixture', servers: env.servers,user:env.user});
+      if (url === '/api/login') return response({csrf: 'csrf-fixture',user:env.user});
       if (url.startsWith('/api/logs/')) return response({id: url.split('/').pop(), text: 'Initial log', exists: true, updated_at: 1000, truncated: false});
       if (url === '/api/start') return response({message: '已启动'}, 202);
       if (url === '/api/logout') return response({});
@@ -63,12 +66,89 @@ function hanging(options) {
     const env = makeEnvironment(false); await settle();
     for (const tick of env.intervals) tick();
     env.events.get('visibilitychange')(); await env.context.refreshStatus(true); await settle();
-    assert.equal(env.calls.length, 0);
+    assert.equal(env.calls.filter(call=>call.url!=='/api/users').length, 0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users').length,1);
+    env.$('user-list').children[0].onclick();
     await env.$('login-form').onsubmit({preventDefault(){}, currentTarget:env.$('login-form')});
     assert.equal(env.calls.filter(c => c.url === '/api/status').length, 1);
     await env.$('logout').onclick(); const count = env.calls.length;
     for (const tick of env.intervals) tick(); env.events.get('visibilitychange')(); await settle();
     assert.equal(env.calls.length, count);
+  });
+  await test('user selection precedes login and only the selected username and entered password are posted',async()=>{
+    const env=makeEnvironment(false);await settle();
+    assert.equal(env.$('password').value,'');
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    env.$('user-list').children[0].onclick();
+    assert.equal(env.$('selected-username').textContent,'Player');
+    assert.equal(env.$('user-picker').hidden,true);assert.equal(env.$('login-form').hidden,false);
+    env.$('password').value='typed-fixture-password';
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    const login=env.calls.find(call=>call.url==='/api/login');
+    assert.deepEqual(JSON.parse(login.options.body),{username:'Player',password:'typed-fixture-password'});
+    assert.equal(env.$('password').value,'');assert.equal(env.$('current-user').textContent,'Player');
+    assert.equal(env.$('user-admin').hidden,true);
+  });
+  await test('switching selected users clears passwords and literal usernames cannot inject HTML',async()=>{
+    const env=makeEnvironment(false);await settle();
+    env.users=[{id:'unsafe',username:'<img src=x onerror=alert(1)>'}];
+    await env.$('refresh-users').onclick();
+    assert.equal(env.$('user-list').children[0].children[1].textContent,env.users[0].username);
+    env.$('user-list').children[0].onclick();env.$('password').value='private';env.$('change-user').onclick();
+    assert.equal(env.$('password').value,'');assert.equal(env.$('user-picker').hidden,false);assert.equal(env.$('login-form').hidden,true);
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+  });
+  await test('administrator sees full user list and can create users with csrf without retaining passwords',async()=>{
+    const env=makeEnvironment(false);await settle();
+    env.user={id:'admin',username:'Admin',role:'admin'};
+    env.users=[{...env.user,minecraft_name:'AdminMC'},{id:'player',username:'Player',role:'user',minecraft_name:'PlayerMC'}];
+    await env.context.refreshUsers();env.$('user-list').children[0].onclick();
+    await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});await settle();
+    assert.equal(env.$('user-admin').hidden,false);assert.ok(env.$('current-user').textContent.includes('管理员'));
+    assert.equal(env.$('admin-users').children[0].children[1].disabled,true);
+    assert.ok(env.$('admin-users').children[1].children[0].textContent.includes('PlayerMC'));
+    const userGets=env.calls.filter(call=>call.url==='/api/users'&&!call.options.method).length;
+    await env.context.refreshStatus();await env.context.refreshStatus();
+    assert.equal(env.calls.filter(call=>call.url==='/api/users'&&!call.options.method).length,userGets,'Status polling must not poll user directory');
+    env.routes.set('/api/users',options=>options.method?response({user:{id:'new'}},201):response({users:env.users}));
+    env.$('new-username').value='New User';env.$('new-user-password').value='created-fixture-password';env.$('new-minecraft-name').value='NewMC';
+    await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
+    const create=env.calls.find(call=>call.url==='/api/users'&&call.options.method==='POST');
+    assert.deepEqual(JSON.parse(create.options.body),{username:'New User',password:'created-fixture-password',minecraft_name:'NewMC'});
+    assert.equal(create.options.headers['X-CSRF-Token'],'csrf-fixture');assert.equal(env.$('new-user-password').value,'');
+    await env.$('logout').onclick();
+    assert.equal(env.$('user-admin').hidden,true);assert.equal(env.$('current-user').textContent,'');assert.equal(env.$('admin-users').children.length,0);
+  });
+  await test('deleting ordinary users requires confirmation csrf and displays backend errors while admin cannot be deleted',async()=>{
+    const env=makeEnvironment();await settle();env.user={id:'admin',username:'Admin',role:'admin'};
+    env.users=[env.user,{id:'player',username:'Player',role:'user'}];await env.context.refreshStatus();await settle();
+    await env.context.deleteUser(env.user);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/delete').length,0);
+    assert.ok(env.$('user-admin-message').textContent.includes('不能删除'));
+    env.routes.set('/api/users/delete',()=>response({error:'fixture delete rejected'},409));
+    env.confirmValue=false;await env.context.deleteUser(env.users[1]);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/delete').length,0);
+    env.confirmValue=true;await env.context.deleteUser(env.users[1]);
+    const request=env.calls.find(call=>call.url==='/api/users/delete');
+    assert.deepEqual(JSON.parse(request.options.body),{id:'player'});assert.equal(request.options.headers['X-CSRF-Token'],'csrf-fixture');
+    assert.ok(env.$('user-admin-message').textContent.includes('fixture delete rejected'));
+  });
+  await test('ordinary players cannot invoke user administration even by calling handlers directly',async()=>{
+    const env=makeEnvironment();await settle();
+    env.$('new-username').value='Bad';env.$('new-user-password').value='fixture';env.$('new-minecraft-name').value='BadMC';
+    await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
+    await env.context.deleteUser({id:'player',username:'Player',role:'user'});
+    assert.equal(env.calls.filter(call=>call.url.startsWith('/api/users')&&call.options.method==='POST').length,0);
+    assert.equal(env.$('user-admin').hidden,true);
+  });
+  await test('anonymous user directory failure is retryable and never starts status polling',async()=>{
+    const env=makeEnvironment(false);await settle();
+    env.routes.set('/api/users',()=>response({error:'fixture unavailable'},503));await env.$('refresh-users').onclick();
+    assert.ok(env.$('users-info').textContent.includes('fixture unavailable'));assert.equal(env.$('refresh-users').disabled,false);
+    env.routes.set('/api/users',()=>response([{id:'plain',username:'Plain array user'}]));await env.$('refresh-users').onclick();
+    assert.equal(env.$('user-list').children[0].children[1].textContent,'Plain array user');
+    assert.equal(env.calls.filter(call=>call.url==='/api/status').length,0);
   });
   await test('timestamps use numeric day/month/year and fixed 24-hour time', async () => {
     const env = makeEnvironment(); await settle();

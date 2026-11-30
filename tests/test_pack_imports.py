@@ -108,6 +108,43 @@ class ImportTests(unittest.TestCase):
                 self.assertEqual(self.service.create(dict(base, **updates))[0], 400)
         self.assertEqual(self.service.jobs, {})
 
+    def test_account_required_rejects_missing_uuid_before_loading_or_allocating(self):
+        self.config['users_required']=True
+        payload={'filename':'a.zip','size':4,'kind':'auto','name':'','accept_eula':True}
+        creator={'id':'site-owner','username':'owner','minecraft_name':'FixturePlayer'}
+        with patch.object(self.service,'_load') as load:
+            for identity in (None,creator,dict(creator,minecraft_uuid='bad')):
+                status,body=self.service.create(payload,creator=identity)
+                self.assertEqual(status,422,body)
+            load.assert_not_called()
+        self.assertEqual(self.service.jobs,{})
+
+    def test_creator_is_separate_from_payload_and_private_job_stores_only_safe_fields(self):
+        creator={'id':'site-owner','username':'owner','minecraft_name':'FixturePlayer','minecraft_uuid':'11111111-2222-4333-8444-555555555555','password':'private-account-password'}
+        payload={'filename':'a.zip','size':4,'kind':'auto','name':'','accept_eula':True}
+        self.assertEqual(self.service.create(dict(payload,creator=creator))[0],400)
+        status,body=self.service.create(payload,creator=creator)
+        self.assertEqual(status,201,body)
+        job=self.service.jobs[body['job']['id']]
+        self.assertNotIn('password',job['creator'])
+        self.assertEqual(job['creator']['minecraft_uuid'],creator['minecraft_uuid'])
+        self.assertNotIn('creator',body['job'])
+
+    def test_promoted_server_has_verified_creator_whitelist_and_op_level_four(self):
+        key=self.queued()
+        self.service.jobs[key]['creator']={'id':'site-owner','username':'owner','minecraft_name':'FixturePlayer','minecraft_uuid':'11111111-2222-4333-8444-555555555555'}
+        self.worker(key)
+        job=self.service.jobs[key]
+        self.assertEqual(job['status'],'ready',job.get('message'))
+        entry=self.manager.added[0];directory=Path(entry['cwd'])
+        self.assertEqual(entry['creator_id'],'site-owner')
+        self.assertEqual(json.loads((directory/'whitelist.json').read_text()),[{'uuid':'11111111-2222-4333-8444-555555555555','name':'FixturePlayer'}])
+        self.assertEqual(json.loads((directory/'ops.json').read_text())[0]['level'],4)
+        self.assertTrue(json.loads((directory/'ops.json').read_text())[0]['bypassesPlayerLimit'])
+        text=(directory/'server.properties').read_text()
+        for line in ('white-list=true','enforce-whitelist=true','op-permission-level=4'):
+            self.assertIn(line,text)
+
     def test_create_enforces_upload_size_free_space_and_storage(self):
         payload = {'filename': 'a.zip', 'size': imports.MAX_UPLOAD+1, 'kind': 'auto', 'name': '', 'accept_eula': True}
         self.assertEqual(self.service.create(payload)[0], 400)

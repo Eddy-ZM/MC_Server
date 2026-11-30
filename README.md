@@ -6,14 +6,15 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 
 ## 已实现
 
+- 先选择用户、再输入密码的登录界面。仅 Admin 可以创建和删除网站用户，删除后原有登录会话立即失效。
 - 每次面板启动扫描 `D:\MinecraftServer`，识别手动加入的服务端；不会自动启动游戏服务器。
-- 同步网页启动和主机直接启动的服务器状态；日志不能输入命令。
+- 同步网页启动和主机直接启动的服务器状态；日志不能输入命令。读取原始日志字节，兼容 UTF-8、GBK/GB18030、带 BOM 的 UTF-16，并处理实时半个中文字符。
 - 启动前确认；运行后显示红色“关服”按钮。一分钟倒计时可取消；有人在线时阻止关服并显示“服务器安全策略中心”。
 - 完成关服后只显示一次顶部横幅，3 秒消失；卡片和重新登录不显示历史完成提示。
 - 登录后每 3 秒刷新状态；日期为日/月/年。导入和首次加载提供加载状态及超时重试。
 - 导入 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ、TGZ；支持有可靠版本信息的服务端包，以及 CurseForge、Modrinth、Prism/MultiMC、HMCL/PCL、原始客户端实例。
 - 分析 Minecraft 和加载器版本，准备原版、Forge、NeoForge、Fabric 服务端，隔离启动测试并验证保存退出，通过后才登记。
-- 创建 `D:\MinecraftServer\项目名称_(端口)`；自动递增端口并避开游戏/RCON 冲突；RCON 端口为游戏端口加 20；正式配置启用正版验证。
+- 创建 `D:\MinecraftServer\项目名称_(端口)`；自动递增端口并避开游戏/RCON 冲突；RCON 端口为游戏端口加 20；正式配置启用正版验证和白名单。创建者从主机认证登录日志匹配 UUID，自动加入白名单并授予 OP 4 级。
 - 生成 CurseForge `manifest.json` + `overrides/` 客户端 ZIP，保留客户端专用模组，过滤账号、日志、存档及主机信息。下载要求登录，支持断点续传。
 
 “任何形式”受可靠元数据、完整依赖及模组兼容性约束。加密/分卷压缩包、缺少加载器版本、依赖不能下载、只适用于客户端的整合包，会明确失败，不会注册半成品。Quilt 可识别，但尚不自动制作服务端。RAR/7Z 需要安装可信的 7-Zip；只有下载 ID 的 CurseForge 包需要 API 密钥。客户端 ZIP 结构和校验已测试，尚未用 CurseForge 图形界面逐个导入、启动游戏。
@@ -39,10 +40,10 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 
    ```powershell
    python -m pip install -r requirements.txt
-   .\scripts\initialize.ps1 -TailscaleAddress 100.100.100.100
+   .\scripts\initialize.ps1 -TailscaleAddress 100.100.100.100 -AdminMinecraftName YourGameName
    ```
 
-   初始化交互设置网站密码并生成证书，拒绝覆盖已有 `config.json`。安装副本中的示例 IP 会被替换。私有文件夹只允许当前用户、SYSTEM 和管理员访问。不要把初始化后的目录提交到 Git。
+   初始化交互设置 Admin 密码、创建私有 `users.json` 并生成证书，拒绝覆盖已有 `config.json`。安装副本中的示例 IP 会被替换。私有文件夹只允许当前用户、SYSTEM 和管理员访问。不要把初始化后的目录提交到 Git。其他账号由 Admin 在网页创建，仓库不附带默认密码。
 
 2. 检查安装副本 `D:\MinecraftStartPanel\setup-import-worker.ps1` 中的 Java 路径，改为实际受信任的本机 Java 安装。管理员 PowerShell 中运行以下两条命令，依次配置专用执行器和正版认证网络策略：
 
@@ -63,7 +64,7 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 
    浏览器访问 `https://主机TailscaleIPv4:8765/`。将生成的 `public-certificate.cer` 交给受信任的玩家并在其系统信任存储中安装；macOS 可使用“钥匙串访问”。**仅分发公有证书，不分发 `private-key.pem`。** 证书一年有效，更新后需重新分发。
 
-5. 首次启动可扫描已有服务端；也可登录后上传新包。需要手动配置时，参照 `config.example.json` 的 `servers` 条目使用实际路径、Java 和端口。不要直接使用示例密码哈希。后台运行可使用同一 Python 的 `pythonw.exe D:\MinecraftStartPanel\launcher.py`，并在 Windows 登录时启动它；仓库不会自动安装登录启动项。
+5. 首次启动可扫描已有服务端；也可登录后上传新包。需要手动配置时，参照 `config.example.json` 的 `servers` 条目使用实际路径、Java 和端口。新建服务器前必须能在已有服务器的认证日志中找到创建者的正版 UUID；不采用玩家聊天里自报的 UUID 或离线 UUID。全新主机需先迁入可信服务器登录日志。后台运行可使用同一 Python 的 `pythonw.exe D:\MinecraftStartPanel\launcher.py`，并在 Windows 登录时启动它；仓库不会自动安装登录启动项。
 
 路径自定义尚未覆盖全部管理员脚本；采用其他磁盘布局前必须同步修改脚本中的固定路径。现有服务端配置的变更需要其下次正常启动才生效。面板启动或更新不会重启游戏服务器。
 
@@ -74,6 +75,8 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 上传文件不能作为主机用户执行 BAT、PowerShell 或任意安装器。新包先进行路径、链接、体积和元数据检查，随后通过 AppContainer 和 JobObject 运行受限 Java。测试阶段禁网并使用一次性测试世界，测试通过后正式配置启用 `online-mode=true`。正式隔离服只允许所需官方认证公网地址段的 HTTPS，阻止主机/LAN 出站；这也可能使依赖其他网络服务的模组不可用。原有手动安装的服务器保持其原有进程方式，不会因此自动变成隔离服。
 
 服务端登记和客户端目录发布采用回滚流程。网页仅有固定的客户端文件 ID 下载入口；没有服务端压缩包下载入口。仓库中的 `build_server_export` 是主机内部工具，不接入网页。
+
+网站账号与 Minecraft 权限分别保存。删除网站账号会撤销网站登录；已有服务器内的白名单和 OP 需要由该服管理员管理。开启现有服务器白名单时保留其已有成员；新服创建者可在游戏内使用白名单命令添加朋友。
 
 ## 测试
 

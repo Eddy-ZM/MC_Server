@@ -1,0 +1,213 @@
+"""Account storage tests use generated disposable credentials and temporary files."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import users
+
+
+class UserStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='mc-users-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root/'private'/'users.json'
+        self.store = users.UserStore(self.path)
+        self.password = secrets.token_urlsafe(18)
+        self.other_password = secrets.token_urlsafe(18)
+
+    def seed(self):
+        self.store.bootstrap([
+            {'username':'Admin', 'password':self.password, 'minecraft_name':'OwnerGame', 'role':'admin'},
+            {'username':'PlayerOne', 'password':self.other_password, 'minecraft_name':'PlayerOne', 'role':'user'}])
+
+    def test_bootstrap_hashes_with_required_algorithm_iterations_and_random_salts(self):
+        self.seed()
+        raw = self.path.read_text('utf-8')
+        self.assertNotIn(self.password,raw)
+        self.assertNotIn(self.other_password,raw)
+        records = json.loads(raw)['users']
+        self.assertEqual(len(bytes.fromhex(records[0]['salt'])),32)
+        self.assertNotEqual(records[0]['salt'],records[1]['salt'])
+        self.assertEqual(records[0]['iterations'],600000)
+        self.assertEqual(records[0]['algorithm'],'pbkdf2-sha256')
+        expected = hashlib.pbkdf2_hmac('sha256',self.password.encode(),bytes.fromhex(records[0]['salt']),600000).hex()
+        self.assertEqual(records[0]['password_hash'],expected)
+
+    def test_authenticate_case_insensitive_username_and_case_sensitive_password(self):
+        self.store.create('PlayerOne',self.password)
+        user = self.store.authenticate('pLaYeRoNe',self.password)
+        self.assertEqual(user['username'],'PlayerOne')
+        self.assertEqual(user['role'],'user')
+        self.assertIsNone(self.store.authenticate('PlayerOne',self.other_password))
+        self.assertIsNone(self.store.authenticate('UnknownName',self.password))
+        self.assertIsNone(self.store.authenticate('PlayerOne',None))
+        self.assertIsNone(self.store.authenticate('../bad',self.password))
+        self.assertEqual(set(user),{'id','username','minecraft_name','role'})
+
+    def test_public_views_expose_only_allowed_fields(self):
+        self.seed()
+        normal = self.store.public_list()
+        admin = self.store.public_list(admin=True)
+        self.assertEqual(set(normal[0]),{'id','username'})
+        self.assertEqual(set(admin[0]),{'id','username','role','minecraft_name'})
+        self.assertEqual(admin[0]['minecraft_name'],'OwnerGame')
+        self.assertNotIn('salt',json.dumps(admin))
+        self.assertNotIn('password',json.dumps(normal))
+
+    def test_create_persist_get_and_delete_keep_id_stable(self):
+        made = self.store.create('NewPlayer',self.password)
+        self.assertEqual(made['role'],'user')
+        self.assertEqual(made['minecraft_name'],'NewPlayer')
+        self.assertRegex(made['id'],r'^[a-f0-9]{32}$')
+        reopened = users.UserStore(self.path)
+        self.assertEqual(reopened.get(made['id']),made)
+        self.assertEqual(reopened.authenticate('NEWPLAYER',self.password),made)
+        made['username'] = 'MutatedCopy'
+        self.assertEqual(self.store.get(made['id'])['username'],'NewPlayer')
+        reopened.delete(made['id'])
+        self.assertIsNone(self.store.get(made['id']))
+        self.assertIsNone(self.store.authenticate('NewPlayer',self.password))
+        self.assertEqual(self.store.public_list(),[])
+        with self.assertRaisesRegex(ValueError,'不存在'):
+            self.store.delete(made['id'])
+
+    def test_admin_cannot_be_deleted(self):
+        self.seed()
+        admin = self.store.authenticate('ADMIN',self.password)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,'管理员'):
+            self.store.delete(admin['id'])
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_bootstrap_never_resets_existing_accounts(self):
+        created = self.store.create('Existing',self.password)
+        before = self.path.read_bytes()
+        self.store.bootstrap([{'username':'OtherOne','password':self.other_password,'role':'admin'}])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.store.get(created['id']),created)
+
+    def test_name_validation_password_bounds_and_duplicate_case(self):
+        for name in ('ab','A'*17,'bad-name','含中文','a b','a/b',None):
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                self.store.create(name,self.password)
+        for password in ('a'*7,'a'*129,None):
+            with self.subTest(password_length=len(password) if password else None),self.assertRaises(ValueError):
+                self.store.create('ValidName',password)
+        with self.assertRaisesRegex(ValueError,'Minecraft'):
+            self.store.create('ValidName',self.password,'bad-game')
+        self.assertFalse(self.path.exists())
+        self.store.create('ValidName',self.password)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,'已存在'):
+            self.store.create('validname',self.other_password)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_bootstrap_validates_entire_seed_before_persisting(self):
+        for seed in ([{'username':'SameOne','password':self.password},{'username':'sameone','password':self.other_password}],
+                     [{'username':'OkayName','password':self.password},{'username':'OtherOne','password':self.password,'role':'root'}],
+                     [{'username':'OkayName','password':self.password},None]):
+            with self.assertRaises(ValueError):
+                self.store.bootstrap(seed)
+            self.assertFalse(self.path.exists())
+
+    def test_user_count_limit_does_not_hash_or_write_extra_account(self):
+        seed = [{'username':'Player'+str(index),'password':self.password} for index in range(64)]
+        # Population capacity is independent of the password primitive tested above.
+        with patch.object(users,'_hash',return_value='a'*64):
+            self.store.bootstrap(seed)
+        self.assertEqual(len(self.store.public_list()),64)
+        before = self.path.read_bytes()
+        with patch.object(users,'_hash') as hashing,self.assertRaisesRegex(ValueError,'64'):
+            self.store.create('TooMany',self.password)
+        hashing.assert_not_called()
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_atomic_save_failure_rolls_back_create_and_delete(self):
+        account = self.store.create('Existing',self.password)
+        before = self.path.read_bytes()
+        with patch.object(users.os,'replace',side_effect=OSError('temporary fixture failure')):
+            with self.assertRaisesRegex(ValueError,'保存失败'):
+                self.store.create('NewPlayer',self.other_password)
+            with self.assertRaisesRegex(ValueError,'保存失败'):
+                self.store.delete(account['id'])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.store.get(account['id']),account)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')),[])
+
+    def test_corrupt_oversized_and_invalid_algorithm_storage_are_rejected(self):
+        self.path.parent.mkdir()
+        for raw in (b'{bad json',b'{}',b'x'*(users.MAX_FILE_BYTES+1)):
+            self.path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.store.public_list()
+        self.path.unlink()
+        self.store.create('Existing',self.password)
+        payload = json.loads(self.path.read_text('utf-8'))
+        payload['users'][0]['iterations'] = 1
+        self.path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(ValueError,'算法'):
+            self.store.authenticate('Existing',self.password)
+
+    def test_duplicate_user_records_on_disk_are_rejected(self):
+        self.store.create('Existing',self.password)
+        payload = json.loads(self.path.read_text('utf-8'))
+        duplicate = dict(payload['users'][0],username='EXISTING',id='f'*32)
+        payload['users'].append(duplicate)
+        self.path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(ValueError,'重复'):
+            self.store.public_list()
+
+    def test_no_password_or_login_attempt_is_printed(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output),contextlib.redirect_stderr(output):
+            self.store.create('PlayerOne',self.password)
+            self.store.authenticate('PlayerOne',self.password)
+            self.store.authenticate('PlayerOne',self.other_password)
+        self.assertEqual(output.getvalue(),'')
+
+    def test_same_username_concurrent_creation_has_one_winner(self):
+        results = []
+        def create():
+            try:
+                results.append(self.store.create('RacePlayer',self.password))
+            except ValueError:
+                results.append(None)
+        threads = [threading.Thread(target=create) for _ in range(2)]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(timeout=10)
+        self.assertEqual(sum(result is not None for result in results),1)
+        self.assertEqual(len(self.store.public_list()),1)
+
+    def test_parent_junction_is_refused_without_reading_external_store(self):
+        external = self.root/'external'
+        external.mkdir()
+        link = self.root/'redirect'
+        if os.name=='nt':
+            result = subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(link),str(external)],capture_output=True)
+            if result.returncode:self.skipTest('Junction fixture unavailable')
+        else:
+            link.symlink_to(external,target_is_directory=True)
+        store = users.UserStore(link/'users.json')
+        with self.assertRaisesRegex(ValueError,'链接|重解析'):
+            store.bootstrap([])
+        self.assertEqual(list(external.iterdir()),[])
+
+    def test_hardlinked_store_is_refused(self):
+        self.store.create('Existing',self.password)
+        os.link(self.path,self.root/'linked-copy.json')
+        with self.assertRaisesRegex(ValueError,'硬链接'):
+            self.store.public_list()
+
+
+if __name__=='__main__':
+    unittest.main()

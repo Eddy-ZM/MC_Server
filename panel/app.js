@@ -2,6 +2,8 @@
 let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
 let shutdownBusy = false;
 let loginBusy = false, statusTask = null;
+let currentUser = null, selectedUser = null, usersVersion = 0, userActionBusy = false;
+let publicUsers = [];
 let statusBusy = false, statusQueued = false, logsBusy = false, logsQueued = false;
 let selectedLog = null, logVersion = 0;
 const cards = new Map();
@@ -62,10 +64,24 @@ async function request(path, body) {
   } finally { clearTimeout(timeout); }
 }
 
-function loggedIn(active) {
+function loggedIn(active, user) {
+  const previousAdmin = currentUser && currentUser.role === 'admin';
+  const previousId = currentUser && currentUser.id;
+  if (active && user) currentUser = user;
+  if (!active) currentUser = null;
   authenticated = active;
   $('login').hidden = active; $('servers').hidden = !active; $('logout').hidden = !active;
+  $('current-user').hidden = !active;
+  $('current-user').textContent = active && currentUser ? currentUser.username + (currentUser.role === 'admin' ? ' · 管理员' : '') : '';
+  const admin = Boolean(active && currentUser && currentUser.role === 'admin');
+  $('user-admin').hidden = !admin;
+  if (admin && (!previousAdmin || previousId !== currentUser.id)) void refreshUsers();
   if (!active) {
+    usersVersion++; selectedUser = null; $('password').value = ''; $('selected-username').textContent = '';
+    $('login-form').hidden = true; $('user-picker').hidden = false;
+    $('admin-users').replaceChildren(); $('user-admin-message').textContent = '';
+    $('new-user-password').value = ''; $('new-username').value = ''; $('new-minecraft-name').value = '';
+    renderUserPicker();
     if (window.PageLoading) window.PageLoading.dismiss();
     csrf = ''; authVersion++; selectedLog = null; logVersion++;
     $('log-viewer').hidden = true; $('log-text').textContent = ''; $('log-info').textContent = '';
@@ -78,6 +94,66 @@ function loggedIn(active) {
     window.ImportPanel.setCsrf(csrf);
     window.ImportPanel.setAuthenticated(active);
   }
+}
+
+function renderUserPicker() {
+  $('user-list').replaceChildren();
+  for (const user of publicUsers) {
+    const button = document.createElement('button'), avatar = document.createElement('span'), name = document.createElement('span');
+    button.type = 'button'; button.className = 'user-choice'; avatar.className = 'user-avatar'; name.className = 'user-choice-name';
+    avatar.textContent = String(user.username).slice(0, 1).toUpperCase(); name.textContent = user.username;
+    button.append(avatar, name);
+    button.onclick = () => {
+      if (authenticated || loginBusy) return;
+      selectedUser = {id:user.id, username:user.username}; $('selected-username').textContent = user.username;
+      $('password').value = ''; $('user-picker').hidden = true; $('login-form').hidden = false; message('');
+      if (typeof $('password').focus === 'function') $('password').focus();
+    };
+    $('user-list').append(button);
+  }
+  $('users-info').textContent = publicUsers.length ? '选择你的用户' : '暂无可用用户，请联系管理员。';
+}
+
+async function refreshUsers() {
+  const version = ++usersVersion, auth = authVersion;
+  const admin = Boolean(authenticated && currentUser && currentUser.role === 'admin');
+  $('refresh-users').disabled = true;
+  try {
+    const data = await request('/api/users');
+    if (version !== usersVersion || auth !== authVersion) return;
+    const list = Array.isArray(data) ? data : data.users;
+    if (!Array.isArray(list)) throw new Error('用户列表格式不正确');
+    const users = list.filter(user => user && typeof user.id === 'string' && typeof user.username === 'string');
+    publicUsers = users.map(user => ({id:user.id, username:user.username})); renderUserPicker();
+    if (admin && authenticated && currentUser && currentUser.role === 'admin') {
+      $('admin-users').replaceChildren();
+      for (const user of users) {
+        const row = document.createElement('div'), label = document.createElement('span'), remove = document.createElement('button');
+        row.className = 'admin-user-row'; remove.type = 'button'; remove.className = 'secondary';
+        label.textContent = user.username + (user.minecraft_name ? ' · ' + user.minecraft_name : '') + (user.role === 'admin' ? ' · 管理员' : '');
+        remove.textContent = user.role === 'admin' ? '管理员' : '删除'; remove.disabled = user.role === 'admin';
+        remove.onclick = () => deleteUser(user); row.append(label, remove); $('admin-users').append(row);
+      }
+    }
+  } catch (error) {
+    if (version !== usersVersion || auth !== authVersion) return;
+    if (error.status === 401 && authenticated) loggedIn(false);
+    else if (admin) $('user-admin-message').textContent = error.message;
+    else $('users-info').textContent = error.message + ' 请点击刷新用户重试。';
+  } finally { if (version === usersVersion) $('refresh-users').disabled = false; }
+}
+
+async function deleteUser(user) {
+  if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
+  if (user.role === 'admin') { $('user-admin-message').textContent = '管理员用户不能删除。'; return; }
+  if (!window.confirm('确定删除用户“' + user.username + '”吗？')) return;
+  userActionBusy = true; const version = authVersion;
+  try {
+    await request('/api/users/delete', {id:user.id});
+    if (version !== authVersion) return;
+    $('user-admin-message').textContent = '用户已删除。'; await refreshUsers();
+  } catch (error) { if (version === authVersion) $('user-admin-message').textContent = error.message; }
+  finally { userActionBusy = false; }
 }
 
 function updateButtons() {
@@ -171,7 +247,7 @@ async function refreshStatus(force = false) {
   try {
     const data = await request('/api/status');
     if (version !== authVersion) return false;
-    csrf = data.csrf; loggedIn(true); renderServers(data.servers);
+    csrf = data.csrf; loggedIn(true, data.user); renderServers(data.servers);
     $('status-updated').textContent = '状态更新于 ' + timeLabel();
     return true;
   } catch (error) {
@@ -284,19 +360,39 @@ async function refreshLogs(force = false) {
 $('login-form').onsubmit = async event => {
   event.preventDefault();
   if (loginBusy) return;
+  if (!selectedUser) { message('请先选择用户'); return; }
   loginBusy = true;
   const loading = window.PageLoading, token = loading ? loading.begin('正在登录…') : null;
   const button = event.currentTarget.querySelector('button'); button.disabled = true;
   authVersion++;
-  try { const data = await request('/api/login', {password: $('password').value}); csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true); await loadServers(); }
+  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value}); csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
   catch (error) {
     message(error.message);
     if (loading && (error.timeout || !error.status || error.status >= 500)) loading.fail(error.message);
   } finally { loginBusy = false; button.disabled = false; if (loading) loading.end(token); }
 };
 $('logout').onclick = async () => {
-  try { await request('/api/logout', {}); loggedIn(false); message('已退出登录', 5000); }
+  try { await request('/api/logout', {}); loggedIn(false); void refreshUsers(); message('已退出登录', 5000); }
   catch (error) { message(error.message); }
+};
+$('change-user').onclick = () => {
+  if (loginBusy) return;
+  selectedUser = null; $('password').value = ''; $('login-form').hidden = true; $('user-picker').hidden = false; message('');
+};
+$('refresh-users').onclick = () => refreshUsers();
+$('new-user-form').onsubmit = async event => {
+  event.preventDefault();
+  if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
+  const username = $('new-username').value.trim(), password = $('new-user-password').value, minecraft_name = $('new-minecraft-name').value.trim();
+  if (!username || !password || !minecraft_name) { $('user-admin-message').textContent = '请填写用户名、密码和 Minecraft 玩家名。'; return; }
+  userActionBusy = true; const version = authVersion, button = event.currentTarget.querySelector('button'); button.disabled = true;
+  try {
+    await request('/api/users', {username, password, minecraft_name});
+    if (version !== authVersion) return;
+    $('new-user-password').value = ''; $('new-username').value = ''; $('new-minecraft-name').value = '';
+    $('user-admin-message').textContent = '用户已创建。'; await refreshUsers();
+  } catch (error) { if (version === authVersion) $('user-admin-message').textContent = error.message; }
+  finally { userActionBusy = false; button.disabled = false; }
 };
 $('refresh-status').onclick = () => loadServers();
 $('refresh-logs').onclick = () => refreshLogs(true);
@@ -310,4 +406,5 @@ setInterval(() => { if (!document.hidden) void refreshStatus(); }, 3000);
 setInterval(() => { if (!document.hidden) void refreshLogs(); }, 3000);
 setInterval(() => { if (!document.hidden && authenticated) refreshShutdownCountdown(); }, 1000);
 clearShutdownToast();
+void refreshUsers();
 if (window.PageLoading) window.PageLoading.finishBoot();

@@ -6,8 +6,7 @@
     "127.0.0.1",
     "100.100.100.100"
   ],
-  "salt": "GENERATED_BY_INITIALIZE_SCRIPT",
-  "password_hash": "GENERATED_BY_INITIALIZE_SCRIPT",
+  "users_required": true,
   "servers": [
     {
       "id": "example",

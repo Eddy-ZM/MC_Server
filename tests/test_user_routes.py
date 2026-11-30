@@ -1,0 +1,85 @@
+"""Exercise actual HTTP role enforcement with temporary accounts and processes."""
+import json
+import secrets
+import threading
+from unittest import mock
+import panel
+import test_panel
+from users import UserStore
+
+
+class UserHTTPTests(test_panel.Fixture):
+    request = test_panel.HTTPTests.request
+    close_server = test_panel.HTTPTests.close_server
+
+    def setUp(self):
+        super().setUp()
+        self.admin_password = secrets.token_urlsafe(16)
+        self.player_password = secrets.token_urlsafe(16)
+        self.config.update(users_required=True, users_path=str(self.root/'users.json'))
+        self.store = UserStore(self.config['users_path'])
+        self.store.bootstrap([
+            {'username':'Admin','password':self.admin_password,'minecraft_name':'ExampleAdmin','role':'admin'},
+            {'username':'PlayerOne','password':self.player_password,'minecraft_name':'PlayerOne','role':'user'}])
+        self.app = panel.Application(self.config,self.manager)
+        self.httpd=panel.Server(('127.0.0.1',0),self.app,context=None)
+        self.port=self.httpd.server_address[1]; self.host=f'127.0.0.1:{self.port}';self.app.hosts={self.host}
+        self.thread=threading.Thread(target=self.httpd.serve_forever,kwargs={'poll_interval':.01},daemon=True)
+        self.thread.start();self.addCleanup(self.close_server)
+        self.cookie=self.csrf=None
+
+    def login_user(self, username='Admin', password=None):
+        self.cookie=self.csrf=None
+        password=password or (self.admin_password if username=='Admin' else self.player_password)
+        code,data,headers=self.request('POST','/api/login',{'username':username,'password':password})
+        self.assertEqual(code,200)
+        self.cookie=headers['Set-Cookie'].split(';')[0];self.csrf=data['csrf']
+        return data['user']
+
+    def test_chooser_is_minimal_and_login_requires_selected_account(self):
+        code,data,_=self.request('GET','/api/users');self.assertEqual(code,200)
+        self.assertEqual([u['username'] for u in data['users']],['Admin','PlayerOne'])
+        self.assertTrue(all(set(user)=={'id','username'} for user in data['users']))
+        self.assertEqual(self.request('POST','/api/login',{'password':self.player_password})[0],400)
+        self.assertEqual(self.request('POST','/api/login',{'username':'Admin','password':self.player_password})[0],401)
+        self.login_user('PlayerOne')
+        code,data,_=self.request('GET','/api/status');self.assertEqual(code,200)
+        self.assertEqual(data['user']['username'],'PlayerOne');self.assertEqual(data['user']['role'],'user')
+
+    def test_only_admin_can_create_delete_or_see_private_profile_fields(self):
+        player=self.login_user('PlayerOne')
+        self.assertTrue(all(set(u)=={'id','username'} for u in self.request('GET','/api/users')[1]['users']))
+        payload={'username':'NewPlayer','password':secrets.token_urlsafe(16),'minecraft_name':'NewPlayer'}
+        self.assertEqual(self.request('POST','/api/users',payload)[0],403)
+        self.assertEqual(self.request('POST','/api/users/delete',{'id':player['id']})[0],403)
+        admin=self.login_user()
+        self.assertTrue(all('minecraft_name' in u for u in self.request('GET','/api/users')[1]['users']))
+        self.assertEqual(self.request('POST','/api/users',payload,{'X-CSRF-Token':'wrong'})[0],403)
+        self.assertEqual(self.request('POST','/api/users',dict(payload,role='admin'))[0],400)
+        code,data,_=self.request('POST','/api/users',payload);self.assertEqual(code,201)
+        self.assertEqual(data['user']['role'],'user')
+        self.assertEqual(self.request('POST','/api/users/delete',{'id':admin['id']})[0],400)
+        self.assertEqual(self.request('POST','/api/users/delete',{'id':data['user']['id']})[0],200)
+        self.assertIsNone(self.store.get(data['user']['id']))
+
+    def test_deleted_user_session_is_immediately_revoked(self):
+        player=self.login_user('PlayerOne');cookie=self.cookie
+        self.store.delete(player['id'])
+        self.assertEqual(self.request('GET','/api/status')[0],401)
+        self.assertEqual(self.request('POST','/api/start',{'id':'first'})[0],401)
+
+    def test_import_creator_is_trusted_session_profile_and_never_payload(self):
+        player=self.login_user('PlayerOne');service=mock.Mock();service.create.return_value=(201,{'job':{}});self.app._imports=service
+        payload={'filename':'pack.zip','size':10,'kind':'auto','name':'','accept_eula':True}
+        creator=dict(player,minecraft_uuid='12345678-1234-4234-8234-123456789abc')
+        with mock.patch.object(panel,'creator_from_logs',return_value=creator) as resolve:
+            self.assertEqual(self.request('POST','/api/imports',dict(payload,creator=creator))[0],400)
+            self.assertEqual(self.request('POST','/api/imports',payload)[0],201)
+        resolve.assert_called_once();self.assertEqual(resolve.call_args.args[0]['id'],player['id'])
+        service.create.assert_called_once_with(payload,creator=creator)
+        with mock.patch.object(panel,'creator_from_logs',side_effect=ValueError('未找到 UUID')):
+            self.assertEqual(self.request('POST','/api/imports',payload)[0],422)
+
+    def test_production_accounts_never_fall_back_to_old_shared_password(self):
+        self.assertEqual(self.request('POST','/api/login',{'username':'Admin','password':self.password})[0],401)
+        self.assertEqual(self.request('GET','/users.json')[0],404)

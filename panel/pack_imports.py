@@ -19,6 +19,8 @@ from pack_exports import build_client_export
 from downloads import DownloadCatalog
 from pack_prepare import prepare_pack
 from name_policy import valid_project_name, PROJECT_NAME_ERROR
+from access_policy import ACCESS_PROPERTIES, apply_creator_access, validate_creator
+from log_encoding import decode_log_bytes
 import isolated_worker
 
 CHUNK_SIZE = 4 * 1024**2
@@ -92,6 +94,7 @@ def properties(name, port, password='', testing=False):
               'motd': name, 'max-players': 20, 'view-distance': 8,
               'simulation-distance': 6, 'spawn-protection': 16,
               'level-name': '__import_test_world' if testing else 'world'}
+    values.update(ACCESS_PROPERTIES)
     return '\n'.join(f'{key}={str(value).encode("unicode_escape").decode("ascii")}' for key, value in values.items())+'\n'
 
 
@@ -159,14 +162,16 @@ class ImportService:
             result['analysis'] = {key: job['analysis'].get(key) for key in ('name', 'minecraft', 'loader_kind', 'loader_version', 'source_format', 'removed_client_mods')}
         try:
             with (self._dir(job['id'])/'progress.log').open('rb') as source:
-                source.seek(max(0, source.seek(0, 2)-40000))
-                log = source.read(40000).decode('utf-8', 'replace')
+                offset=max(0, source.seek(0, 2)-40000)
+                source.seek(offset)
+                log = decode_log_bytes(source.read(40000), start_truncated=bool(offset))
             if job.get('status') == 'testing':
                 boot = self._dir(job['id'])/'boot.log'
                 if boot.is_file():
                     with boot.open('rb') as source:
-                        source.seek(max(0, source.seek(0,2)-30000))
-                        log += '\n'+source.read(30000).decode('utf-8', 'replace')
+                        offset=max(0, source.seek(0,2)-30000)
+                        source.seek(offset)
+                        log += '\n'+decode_log_bytes(source.read(30000), start_truncated=bool(offset))
             result['log_tail'] = self._redact(log)
         except FileNotFoundError:
             result['log_tail'] = ''
@@ -212,7 +217,7 @@ class ImportService:
                 return 404, {'error': '导入任务不存在'}
             return 200, {'job': self._public(self.jobs[key])}
 
-    def create(self, payload):
+    def create(self, payload, creator=None):
         if not isinstance(payload, dict) or set(payload) != {'filename', 'size', 'kind', 'name', 'accept_eula'} or payload.get('accept_eula') is not True:
             return 400, {'error': '请确认文件信息并接受 Minecraft EULA'}
         filename, size, kind, name = (payload.get(k) for k in ('filename', 'size', 'kind', 'name'))
@@ -222,6 +227,10 @@ class ImportService:
             return 400, {'error': '请上传 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ 或 TGZ 整合包'}
         if type(size) is not int or not 1 <= size <= MAX_UPLOAD or kind not in ('auto', 'server', 'client'):
             return 400, {'error': '文件信息不正确，压缩包最大 10 GB'}
+        if creator is not None or self.config.get('users_required'):
+            try:creator=validate_creator(creator)
+            except PackError as error:
+                return 422, {'code':'creator_identity_required','error':str(error)}
         self._load()
         with self.lock:
             if len(self.jobs)>=100 or sum(j['status'] in {'queued', 'uploading'} | ACTIVE for j in self.jobs.values())>=8:
@@ -233,6 +242,7 @@ class ImportService:
             now = time.time()
             job = dict(id=key, filename=filename, size=size, kind=kind, name=name, requested_name=name.strip(), accept_eula=True,
                        uploaded=0, status='uploading', stage='uploading', message='等待上传文件', created_at=now, updated_at=now)
+            if creator is not None:job['creator']=creator
             self.jobs[key] = job
             self._save(job)
             return 201, {'job': self._public(job), 'chunk_size': CHUNK_SIZE}
@@ -366,6 +376,9 @@ class ImportService:
     def _promote(self, key, analysis, plan, java, sandbox):
         if not valid_project_name(self.jobs[key].get('requested_name', '')):
             raise PackError(PROJECT_NAME_ERROR)
+        creator=self.jobs[key].get('creator')
+        if creator is not None or self.config.get('users_required'):
+            creator=validate_creator(creator)
         worker_config = isolated_worker._read_config()
         if not worker_config.get('production_firewall_verified'):
             raise PackError('开服测试已通过，生产隔离网络尚未配置，未发布服务器；请联系管理员')
@@ -391,6 +404,7 @@ class ImportService:
                 shutil.rmtree(test_world)
             password = self._rcon_password()
             (sandbox/'server.properties').write_text(properties(name, port, password), 'ascii')
+            if creator is not None:apply_creator_access(sandbox,creator)
             server_id = 'import-'+key[:20]
             marker = {'backend': 'windows-appcontainer-v1', 'id': server_id, 'java_major': plan['java_major'],
                       'arguments': plan['arguments'], 'import_id': key}
@@ -408,6 +422,7 @@ class ImportService:
             entry = {'id': server_id, 'name': analysis['name'], 'cwd': str(destination), 'script': str(destination/'run.bat'),
                      'java': java, 'port': port, 'args': [], 'managed': True,
                      'managed_arguments': plan['arguments'], 'import_id': key, 'java_major': plan['java_major']}
+            if creator is not None:entry['creator_id']=creator['id']
             client_published=False
             try:
                 isolated_worker.prepare_server_profile(destination, java)

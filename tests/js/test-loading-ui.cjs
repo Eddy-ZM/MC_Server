@@ -96,8 +96,9 @@ function environment(integrated = false) {
       requests++; calls.push({url, options});
       if (!integrated) throw new Error('Loading UI must not send network requests');
       if (routes.has(url)) return routes.get(url)(options);
-      if (url === '/api/login') return Promise.resolve(response({csrf: 'fixture-csrf'}));
-      if (url === '/api/status') return Promise.resolve(response({csrf: 'fixture-csrf', servers: []}));
+      if (url === '/api/users') return Promise.resolve(response({users:[{id:'player',username:'Player'}]}));
+      if (url === '/api/login') return Promise.resolve(response({csrf: 'fixture-csrf',user:{id:'player',username:'Player',role:'user'}}));
+      if (url === '/api/status') return Promise.resolve(response({csrf: 'fixture-csrf', servers: [],user:{id:'player',username:'Player',role:'user'}}));
       throw new Error('Unexpected request ' + url);
     },
   };
@@ -127,6 +128,8 @@ function environment(integrated = false) {
   if (integrated) {
     const submit = document.createElement('button');
     elements.get('login-form').append(submit);
+    elements.get('new-user-form').append(document.createElement('button'));
+    env.selectUser = async () => { await settle(); elements.get('user-list').children[0].click(); };
     env.submit = () => elements.get('login-form').onsubmit({preventDefault() {}, currentTarget: elements.get('login-form')});
     vm.runInContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context, {filename: 'app.js'});
   }
@@ -272,13 +275,15 @@ test('loading messages render literal text and module creates no fetch or pollin
     const env = environment(true); released(env);
     for (const timer of env.intervals.values()) timer.callback();
     env.events.get('visibilitychange')(); await settle();
-    assert.equal(env.calls.length, 0); released(env);
+    assert.equal(env.calls.filter(call=>call.url!=='/api/users').length, 0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users').length,1); released(env);
   });
 
   await integration('deferred login displays loading, prevents duplicate POST, and waits for server status', async () => {
     const env = environment(true), login = deferred(), status = deferred();
     env.routes.set('/api/login', () => login.promise);
     env.routes.set('/api/status', () => status.promise);
+    await env.selectUser();
     const submitted = env.submit(); visible(env);
     await env.submit(); assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);
     login.resolve(response({csrf: 'fixture-csrf'})); await settle(); visible(env);
@@ -292,6 +297,7 @@ test('loading messages render literal text and module creates no fetch or pollin
     env.routes.set('/api/login', options => new Promise((resolve, reject) => {
       options.signal.addEventListener('abort', () => reject(new Error('fixture abort')));
     }));
+    await env.selectUser();
     const submitted = env.submit(); visible(env); env.advance(10000); await submitted; failed(env);
     env.advance(60000); failed(env);
     assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);
@@ -301,7 +307,7 @@ test('loading messages render literal text and module creates no fetch or pollin
   });
 
   await integration('background status refresh leaves page interactive throughout deferred network response', async () => {
-    const env = environment(true); await env.submit(); released(env);
+    const env = environment(true); await env.selectUser(); await env.submit(); released(env);
     const status = deferred(); env.routes.set('/api/status', () => status.promise);
     const refresh = env.context.refreshStatus(); released(env);
     status.resolve(response({csrf: 'fixture-csrf', servers: []})); await refresh; released(env);
@@ -310,6 +316,7 @@ test('loading messages render literal text and module creates no fetch or pollin
   await integration('failed foreground status retries only GET on click while preserving single login POST', async () => {
     const env = environment(true);
     env.routes.set('/api/status', async () => response({error: 'fixture unavailable'}, 503));
+    await env.selectUser();
     await env.submit(); failed(env);
     assert.equal(env.calls.filter(call => call.url === '/api/status').length, 1);
     assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);

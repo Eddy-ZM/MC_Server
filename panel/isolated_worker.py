@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from log_encoding import decode_log_bytes
 
 IMPORT_ROOT = Path(r'D:\MinecraftImportWork')
 SERVER_ROOT = Path(r'D:\MinecraftServer')
@@ -301,7 +302,7 @@ class SandboxProcess:
             pass
 
     def tail(self):
-        with self.output_lock:return bytes(self.output).decode('utf-8',errors='replace')
+        with self.output_lock:return decode_log_bytes(self.output, start_truncated=len(self.output)>=262144)
 
     def poll(self):
         if self.closed:return None

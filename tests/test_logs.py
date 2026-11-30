@@ -32,6 +32,16 @@ class LogFixture(fixtures.Fixture):
 
 
 class LogManagerTests(LogFixture):
+    def test_chinese_legacy_gbk_and_utf16_logs_decode_before_redaction(self):
+        line='[INFO] 中文玩家进入服务器 password=secret-value\n'
+        for encoding in ('utf-8','gb18030','utf-16'):
+            with self.subTest(encoding=encoding):
+                self.log.write_bytes(line.encode(encoding))
+                text=self.read_log()['text']
+                self.assertIn('中文玩家进入服务器',text)
+                self.assertNotIn('secret-value',text)
+                self.assertNotIn('\ufffd',text)
+
     def test_unknown_ids_never_read_files_or_launch(self):
         for key in ('missing', '../server.properties', 'first/latest.log', 'first?file=secret', 'first&calc'):
             with self.subTest(key=key):
