@@ -4,6 +4,8 @@ let shutdownBusy = false;
 let loginBusy = false, statusTask = null;
 let currentUser = null, selectedUser = null, usersVersion = 0, userActionBusy = false;
 let publicUsers = [];
+let deviceViewsVersion = 0;
+const deviceViews = new Map();
 let statusBusy = false, statusQueued = false, logsBusy = false, logsQueued = false;
 let selectedLog = null, logVersion = 0;
 const cards = new Map();
@@ -106,11 +108,13 @@ function loggedIn(active, user) {
   const admin = Boolean(active && currentUser && currentUser.role === 'admin');
   $('user-admin').hidden = !admin;
   if (previousAdmin && !admin) {
+    clearDeviceViews();
     usersVersion++; $('admin-users').replaceChildren();
     $('new-user-password').value = ''; $('new-username').value = ''; $('new-minecraft-name').value = '';
   }
   if (admin && (!previousAdmin || previousId !== currentUser.id)) void refreshUsers();
   if (!active) {
+    clearDeviceViews();
     usersVersion++; selectedUser = null; $('password').value = ''; $('selected-username').textContent = '';
     $('login-form').hidden = true; $('user-picker').hidden = false;
     $('admin-users').replaceChildren(); $('user-admin-message').textContent = '';
@@ -160,6 +164,7 @@ async function refreshUsers() {
     const users = list.filter(user => user && typeof user.id === 'string' && typeof user.username === 'string');
     publicUsers = users.map(user => ({id:user.id, username:user.username})); renderUserPicker();
     if (admin && authenticated && currentUser && currentUser.role === 'admin') {
+      clearDeviceViews();
       $('admin-users').replaceChildren();
       for (const user of users) {
         const row = document.createElement('div'), label = document.createElement('span'), remove = document.createElement('button');
@@ -176,7 +181,12 @@ async function refreshUsers() {
         role.onchange = () => { save.disabled = userActionBusy || protectedAdmin(user) || role.value === user.role; };
         save.onclick = () => changeUserRole(user, role.value, {role, save});
         controls.append(role, save);
-        remove.onclick = () => deleteUser(user); row.append(label, remove, controls); $('admin-users').append(row);
+        const devices = document.createElement('button'), panel = document.createElement('details');
+        devices.type = 'button'; devices.className = 'secondary user-devices-button'; devices.textContent = '查看设备';
+        panel.className = 'user-devices-panel'; panel.hidden = true;
+        const view = {button:devices, panel, busy:false}; deviceViews.set(user.id, view);
+        devices.onclick = () => showUserDevices(user, view);
+        remove.onclick = () => deleteUser(user); row.append(label, remove, controls, devices, panel); $('admin-users').append(row);
       }
     }
   } catch (error) {
@@ -185,6 +195,100 @@ async function refreshUsers() {
     else if (admin) $('user-admin-message').textContent = error.message;
     else $('users-info').textContent = error.message + ' 请点击刷新用户重试。';
   } finally { if (version === usersVersion) $('refresh-users').disabled = false; }
+}
+
+function clearDeviceViews() {
+  deviceViewsVersion++;
+  for (const view of deviceViews.values()) {
+    view.panel.replaceChildren(); view.panel.hidden = true; view.panel.open = false;
+    view.button.textContent = '查看设备'; view.button.disabled = false;
+  }
+  deviceViews.clear();
+}
+
+function deviceValue(value) {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '未提供';
+}
+
+function deviceTime(value) {
+  if (value === null || value === undefined || value === '') return '未提供';
+  const timestamp = typeof value === 'number' && Number.isFinite(value) ? value * 1000 :
+    typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(timestamp) && !Number.isNaN(new Date(timestamp).getTime()) ? timeLabel(timestamp) : '未提供';
+}
+
+function deviceFields(parent, entries) {
+  const list = document.createElement('dl'); list.className = 'device-fields';
+  for (const [name, value] of entries) {
+    const term = document.createElement('dt'), definition = document.createElement('dd');
+    term.textContent = name; definition.textContent = deviceValue(value); list.append(term, definition);
+  }
+  parent.append(list);
+}
+
+function deviceSnapshot(parent, title, snapshot) {
+  const details = document.createElement('details'), summary = document.createElement('summary');
+  details.className = 'device-snapshot'; summary.textContent = title; details.append(summary);
+  const node = snapshot && snapshot.tailscale || {}, browser = snapshot && snapshot.browser || {};
+  const resolution = Number.isFinite(browser.screen_width) && Number.isFinite(browser.screen_height) ?
+    browser.screen_width + ' × ' + browser.screen_height : '未提供';
+  deviceFields(details, [
+    ['设备名', node.hostname], ['Tailscale 节点', node.node_id], ['设备系统', node.os], ['Tailscale IP', node.ip],
+    ['浏览器', browser.ua], ['浏览器平台', browser.platform], ['语言', browser.language], ['时区', browser.timezone],
+    ['屏幕分辨率', resolution], ['色深', browser.color_depth], ['逻辑处理器数量', browser.hardware_concurrency],
+    ['浏览器报告内存（GB）', browser.device_memory], ['触控点数量', browser.max_touch_points],
+  ]);
+  parent.append(details);
+}
+
+async function showUserDevices(user, suppliedView) {
+  if (!authenticated || !currentUser || currentUser.role !== 'admin') return;
+  const view = suppliedView || deviceViews.get(user.id);
+  if (!view || deviceViews.get(user.id) !== view || view.busy) return;
+  const auth = authVersion, users = usersVersion, generation = deviceViewsVersion, actor = currentUser.id;
+  const active = () => auth === authVersion && users === usersVersion && generation === deviceViewsVersion &&
+    authenticated && currentUser && currentUser.id === actor && currentUser.role === 'admin' && deviceViews.get(user.id) === view;
+  view.busy = true; view.button.disabled = true;
+  view.panel.replaceChildren(); view.panel.hidden = false; view.panel.open = true;
+  const pending = document.createElement('summary'); pending.textContent = '正在读取设备记录…'; view.panel.append(pending);
+  try {
+    const data = await request('/api/users/devices');
+    if (!active()) return;
+    if (!Array.isArray(data.devices)) throw new Error('设备记录格式不正确');
+    const records = data.devices.filter(record => record && record.user_id === user.id);
+    view.panel.replaceChildren();
+    const summary = document.createElement('summary'); summary.textContent = user.username + '：设备 ' + records.length + '/2';
+    view.panel.append(summary); view.button.textContent = '查看设备（' + records.length + '/2）';
+    if (!records.length) {
+      const empty = document.createElement('p'); empty.textContent = '尚无设备记录。'; view.panel.append(empty);
+    }
+    for (const [index, record] of records.entries()) {
+      const item = document.createElement('section'), heading = document.createElement('h4');
+      const last = record.last_device || {}, first = record.first_device || {};
+      const node = last.tailscale || first.tailscale || {};
+      heading.textContent = '设备 ' + (index + 1) + ' · ' + deviceValue(node.hostname); item.className = 'device-record'; item.append(heading);
+      deviceFields(item, [['设备系统', node.os], ['Tailscale IP', node.ip],
+        ['首次登录时间', deviceTime(record.first_seen)], ['最近登录时间', deviceTime(record.last_seen)]]);
+      deviceSnapshot(item, '首次设备信息', record.first_device);
+      deviceSnapshot(item, '最近设备信息', record.last_device); view.panel.append(item);
+    }
+  } catch (error) {
+    if (!active()) return;
+    if (error.status === 401) loggedIn(false);
+    else if (error.status === 403) {
+      clearDeviceViews(); $('user-admin').hidden = true;
+      $('user-admin-message').textContent = error.message; message(error.message);
+      void refreshStatus(true);
+    } else {
+      view.panel.replaceChildren(); const failure = document.createElement('summary');
+      failure.textContent = error.message + ' 请点击“查看设备”重试。'; view.panel.append(failure);
+    }
+  } finally {
+    view.busy = false;
+    if (active()) view.button.disabled = false;
+  }
 }
 
 function protectedAdmin(user) {

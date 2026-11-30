@@ -39,7 +39,7 @@ class DeviceHTTPTests(test_panel.Fixture):
 
     def test_first_success_binds_same_node_across_browser_changes_and_exempt_login_preserves_binding(self):
         self.login_as('Admin')
-        self.assertFalse((self.root/'device-bindings.json').exists())
+        self.assertTrue((self.root/'device-bindings.json').exists())
         self.login_as('PlayerOne',device={'platform':'Win32','screen_width':1920})
         self.assertEqual(self.request('GET','/api/status')[0],200)
         self.login_as('PlayerTwo',403,{'platform':'MacIntel','screen_width':1440})
@@ -47,7 +47,7 @@ class DeviceHTTPTests(test_panel.Fixture):
         self.login_as('PlayerTwo',403)
         self.login_as('PlayerOne')
         records=json.loads((self.root/'device-bindings.json').read_text('utf-8'))['bindings']
-        self.assertEqual(len(records),1)
+        self.assertEqual(len(records),3)
 
     def test_invalid_password_never_claims_device_and_body_cannot_override_verified_node(self):
         self.assertEqual(self.request('POST','/api/login',{'username':'PlayerOne','password':'wrong-value'})[0],401)
@@ -64,16 +64,40 @@ class DeviceHTTPTests(test_panel.Fixture):
         self.login_as('PlayerTwo')
         self.assertEqual(self.request('GET','/api/status')[0],200)
 
-    def test_resolution_failure_blocks_ordinary_but_exempt_accounts_need_no_device_lookup(self):
+    def test_resolution_failure_blocks_all_accounts_until_device_can_be_verified(self):
         self.app.device_resolver.resolve.side_effect=DeviceIdentityUnavailable('设备身份不可核实')
         self.login_as('PlayerOne',403)
         for name in ('Admin','EdwardMu'):
-            self.login_as(name)
-            self.assertEqual(self.request('GET','/api/status')[0],200)
+            self.login_as(name,403)
 
     def test_bad_binding_store_is_not_reset_and_never_bypassed_by_ordinary_login(self):
         path=self.root/'device-bindings.json';path.write_text('broken','utf-8')
         self.login_as('PlayerOne',503)
         self.assertEqual(path.read_text('utf-8'),'broken')
-        self.login_as('Admin');self.login_as('EdwardMu')
+        self.login_as('Admin',503);self.login_as('EdwardMu',503)
         self.assertEqual(path.read_text('utf-8'),'broken')
+
+    def test_all_accounts_are_limited_to_two_nodes_but_existing_nodes_keep_working(self):
+        for username in ('Admin','EdwardMu','PlayerOne'):
+            for index in (1,2):
+                self.device={'key':f'tailscale:{username}-node-{index}','tailscale':{'node_id':f'{username}-node-{index}','hostname':f'PC{index}','os':'windows','ip':f'100.64.1.{index}'}}
+                self.login_as(username)
+            self.device={'key':f'tailscale:{username}-node-3','tailscale':{'node_id':f'{username}-node-3','hostname':'PC3','os':'windows','ip':'100.64.1.3'}}
+            data=self.login_as(username,403);self.assertEqual(data['code'],'device_limit')
+            self.device={'key':f'tailscale:{username}-node-1','tailscale':{'node_id':f'{username}-node-1','hostname':'PC1','os':'windows','ip':'100.64.1.1'}}
+            self.login_as(username)
+
+    def test_device_details_are_admin_only_and_record_every_successful_account(self):
+        self.assertEqual(self.request('GET','/api/users/devices')[0],401)
+        self.login_as('PlayerOne',device={'platform':'Win32','screen_width':1920})
+        self.assertEqual(self.request('GET','/api/users/devices')[0],403)
+        self.login_as('EdwardMu')
+        self.assertEqual(self.request('GET','/api/users/devices')[0],403)
+        self.login_as('Admin')
+        code,data,_=self.request('GET','/api/users/devices');self.assertEqual(code,200)
+        self.assertEqual(data['max_devices'],2)
+        self.assertEqual({d['username'] for d in data['devices']},{'Admin','EdwardMu','PlayerOne'})
+        self.assertNotIn('password',json.dumps(data));self.assertNotIn(str(self.root),json.dumps(data))
+        player=next(d for d in data['devices'] if d['username']=='PlayerOne')
+        self.assertEqual(player['first_device']['browser']['screen_width'],1920)
+        self.assertEqual(player['last_device']['tailscale']['hostname'],'Test PC')

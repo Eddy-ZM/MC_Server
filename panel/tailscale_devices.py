@@ -23,10 +23,11 @@ class TailscaleDevices:
     def resolve(self, address):
         try:
             address = str(ipaddress.ip_address(address))
-            if ipaddress.ip_address(address) not in ipaddress.ip_network('100.64.0.0/10'):
+            local = ipaddress.ip_address(address).is_loopback
+            if not local and ipaddress.ip_address(address) not in ipaddress.ip_network('100.64.0.0/10'):
                 raise ValueError()
         except ValueError:
-            raise DeviceIdentityUnavailable('普通账号须通过 Tailscale 设备直接连接后登录；Admin 和 EdwardMu 不受限制。') from None
+            raise DeviceIdentityUnavailable('须通过 Tailscale 或主机本地连接后登录。') from None
         with self.lock:
             now = time.monotonic()
             if now-self.checked_at > 5 or address not in self.nodes:
@@ -54,6 +55,9 @@ class TailscaleDevices:
                             if ip in nodes and nodes[ip]['key']!=identity['key']:
                                 raise ValueError()
                             nodes[ip]=identity
+                            if node is data.get('Self'):
+                                nodes['127.0.0.1']=identity
+                                nodes['::1']=identity
                     self.nodes,self.checked_at=nodes,now
                 except (OSError,subprocess.SubprocessError,ValueError,TypeError):
                     self.nodes={};self.checked_at=0

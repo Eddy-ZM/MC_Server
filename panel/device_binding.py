@@ -1,4 +1,4 @@
-"""Private binding of a server-verified stable Tailscale device to one account.
+"""Private Tailscale device ownership and a two-device limit per account.
 
 This module does not trust browser metadata as identity, resolve Tailscale nodes,
 authenticate users, or log login attempts. Callers must verify user/device first.
@@ -6,6 +6,7 @@ authenticate users, or log login attempts. Callers must verify user/device first
 from __future__ import annotations
 
 import hashlib
+import copy
 import ipaddress
 import json
 import math
@@ -19,8 +20,10 @@ import time
 
 MAX_FILE_BYTES = 8*1024**2
 MAX_BINDINGS = 10000
+MAX_DEVICES_PER_USER = 2
 MAX_METADATA_BYTES = 8192
 CONFLICT_MESSAGE = '此设备已绑定其他账号，无法登录；Admin 和 EdwardMu 不受此限制。'
+LIMIT_MESSAGE = '此账号已绑定两个设备，无法在新设备登录。'
 STORAGE_MESSAGE = '设备绑定信息暂时不可用，请联系管理员。'
 DEVICE_MESSAGE = '无法确认有效设备信息，请重新连接 Tailscale 后登录。'
 _NAMES = re.compile(r'[A-Za-z0-9_]{3,16}')
@@ -37,6 +40,19 @@ _BROWSER_NUMBERS = {'screen_width':65536,'screen_height':65536,'color_depth':128
 class DeviceBoundError(ValueError):
     def __init__(self):
         super().__init__(CONFLICT_MESSAGE)
+
+
+class DeviceLimitError(ValueError):
+    def __init__(self):
+        super().__init__(LIMIT_MESSAGE)
+
+
+def _exempt(username):
+    return username.casefold() in ('admin','edwardmu')
+
+
+def _record_id(device_id,user_id):
+    return hashlib.sha256((device_id+':'+user_id).encode('utf-8')).hexdigest()
 
 
 def _text(value, maximum):
@@ -129,13 +145,18 @@ class DeviceBindings:
                     result[key] = value
                 return result
             payload = json.loads(raw.decode('utf-8'),object_pairs_hook=unique_pairs)
-            if not isinstance(payload,dict) or set(payload)!={'version','bindings'} or payload['version']!=1:
+            if not isinstance(payload,dict) or set(payload)!={'version','bindings'} or type(payload['version']) is not int or payload['version'] not in (1,2):
                 raise ValueError(STORAGE_MESSAGE)
             bindings = payload['bindings']
             if not isinstance(bindings,dict) or len(bindings)>MAX_BINDINGS:
                 raise ValueError(STORAGE_MESSAGE)
+            normalized = {}
+            owners = {}
             for key,record in bindings.items():
-                if not _HASH.fullmatch(key) or not isinstance(record,dict) or set(record)!={'user_id','username','first_seen','last_seen','first_device','last_device'}:
+                fields = {'user_id','username','first_seen','last_seen','first_device','last_device'}
+                if payload['version']==2:
+                    fields.add('device_id')
+                if not _HASH.fullmatch(key) or not isinstance(record,dict) or set(record)!=fields:
                     raise ValueError(STORAGE_MESSAGE)
                 if not isinstance(record['user_id'],str) or not _USER_ID.fullmatch(record['user_id']):
                     raise ValueError(STORAGE_MESSAGE)
@@ -147,13 +168,26 @@ class DeviceBindings:
                 for field in ('first_device','last_device'):
                     if record[field]!=_metadata(record[field]):
                         raise ValueError(STORAGE_MESSAGE)
-            return bindings
+                device_id = key if payload['version']==1 else record['device_id']
+                if not isinstance(device_id,str) or not _HASH.fullmatch(device_id):
+                    raise ValueError(STORAGE_MESSAGE)
+                record_id = _record_id(device_id,record['user_id'])
+                if payload['version']==2 and key!=record_id or record_id in normalized:
+                    raise ValueError(STORAGE_MESSAGE)
+                if not _exempt(record['username']):
+                    if device_id in owners and owners[device_id]!=record['user_id']:
+                        raise ValueError(STORAGE_MESSAGE)
+                    owners[device_id] = record['user_id']
+                normalized[record_id] = dict(record,device_id=device_id)
+            # A v1 file is converted only in memory. A failed/denied bind leaves
+            # the exact old bytes intact; the next successful write emits v2.
+            return normalized
         except (OSError,UnicodeError,ValueError,TypeError,OverflowError,RecursionError) as exc:
             raise ValueError(STORAGE_MESSAGE) from exc
 
     def _write(self,bindings):
         self._plain()
-        raw = json.dumps({'version':1,'bindings':bindings},ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
+        raw = json.dumps({'version':2,'bindings':bindings},ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
         if len(bindings)>MAX_BINDINGS or len(raw)>MAX_FILE_BYTES:
             raise ValueError(STORAGE_MESSAGE)
         temporary = None
@@ -180,21 +214,24 @@ class DeviceBindings:
     def bind(self,user,device):
         if not isinstance(user,dict) or not isinstance(user.get('username'),str) or not _NAMES.fullmatch(user['username']):
             raise ValueError(DEVICE_MESSAGE)
-        # Privileged authenticated accounts neither create bindings nor touch an
-        # existing owner's record, including when storage is broken/unavailable.
-        if user['username'].lower() in ('admin','edwardmu'):
-            return None
         if not isinstance(user.get('id'),str) or not _USER_ID.fullmatch(user['id']):
             raise ValueError(DEVICE_MESSAGE)
         if not isinstance(device,dict) or not isinstance(device.get('key'),str) or not _DEVICE_KEY.fullmatch(device['key']):
             raise ValueError(DEVICE_MESSAGE)
         metadata = _metadata(device)
-        key = hashlib.sha256(device['key'].encode('utf-8')).hexdigest()
+        device_id = hashlib.sha256(device['key'].encode('utf-8')).hexdigest()
+        key = _record_id(device_id,user['id'])
         with self.lock:
             bindings = self._read()
             record = bindings.get(key)
-            if record and record['user_id']!=user['id']:
-                raise DeviceBoundError()
+            if not _exempt(user['username']):
+                for existing in bindings.values():
+                    if existing['device_id']==device_id and existing['user_id']!=user['id'] and not _exempt(existing['username']):
+                        raise DeviceBoundError()
+            # Count unique stable nodes, independently of IP/browser changes.
+            devices = {existing['device_id'] for existing in bindings.values() if existing['user_id']==user['id']}
+            if not record and device_id not in devices and len(devices)>=MAX_DEVICES_PER_USER:
+                raise DeviceLimitError()
             now = time.time()
             if not math.isfinite(now) or now<0:
                 raise ValueError(STORAGE_MESSAGE)
@@ -204,7 +241,18 @@ class DeviceBindings:
             else:
                 if len(bindings)>=MAX_BINDINGS:
                     raise ValueError(STORAGE_MESSAGE)
-                bindings[key] = {'user_id':user['id'],'username':user['username'],
+                bindings[key] = {'device_id':device_id,'user_id':user['id'],'username':user['username'],
                                  'first_seen':now,'last_seen':now,'first_device':metadata,'last_device':metadata}
             self._write(bindings)
         return None
+
+    def public_list(self,user_id=None):
+        """Return safe detached records; authorization belongs to the HTTP layer."""
+        if user_id is not None and (not isinstance(user_id,str) or not _USER_ID.fullmatch(user_id)):
+            raise ValueError(DEVICE_MESSAGE)
+        with self.lock:
+            records = self._read()
+            fields = ('user_id','username','first_seen','last_seen','first_device','last_device')
+            return [dict(id=key,**{field:copy.deepcopy(record[field]) for field in fields})
+                    for key,record in sorted(records.items(),key=lambda item:(item[1]['first_seen'],item[0]))
+                    if user_id is None or record['user_id']==user_id]

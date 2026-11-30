@@ -34,7 +34,7 @@ class TailscaleDeviceTests(unittest.TestCase):
 
     def test_unverified_local_lan_unknown_or_failed_status_never_falls_back_to_ip(self):
         resolver=TailscaleDevices()
-        for ip in ('127.0.0.1','192.168.1.1','invalid'):
+        for ip in ('192.168.1.1','invalid'):
             with self.assertRaises(DeviceIdentityUnavailable):resolver.resolve(ip)
         for failure in (OSError(),subprocess.TimeoutExpired('tailscale',5)):
             with patch('tailscale_devices.subprocess.run',side_effect=failure),self.assertRaises(DeviceIdentityUnavailable):
@@ -46,3 +46,4 @@ class TailscaleDeviceTests(unittest.TestCase):
         data={'BackendState':'Running','Self':{'ID':'self-node','HostName':'host','OS':'windows','TailscaleIPs':['100.64.1.9']},'Peer':{}}
         with patch('tailscale_devices.subprocess.run',return_value=Mock(stdout=json.dumps(data).encode())):
             self.assertEqual(TailscaleDevices().resolve('100.64.1.9')['key'],'tailscale:self-node')
+            self.assertEqual(TailscaleDevices().resolve('127.0.0.1')['key'],'tailscale:self-node')

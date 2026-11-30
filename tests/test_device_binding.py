@@ -1,5 +1,6 @@
 """Device binding tests use synthetic identities and isolated temporary storage."""
 import hashlib
+import copy
 import json
 import os
 from pathlib import Path
@@ -30,15 +31,33 @@ class DeviceBindingTests(unittest.TestCase):
     def records(self):
         return json.loads(self.path.read_text('utf-8'))['bindings']
 
+    def another_device(self,number):
+        device = copy.deepcopy(self.device)
+        device['key'] = 'tailscale:stable-device-'+str(number)
+        device['tailscale']['node_id'] = 'stable-device-'+str(number)
+        return device
+
+    def make_legacy(self):
+        legacy = {}
+        for record in self.records().values():
+            record = copy.deepcopy(record)
+            device_id = record.pop('device_id')
+            legacy[device_id] = record
+        self.path.write_text(json.dumps({'version':1,'bindings':legacy}),encoding='utf-8')
+        return self.path.read_bytes()
+
     def test_first_bind_uses_stable_key_hash_and_private_whitelist_metadata(self):
         self.device['browser']['arbitrary_private_field'] = 'not saved'
         self.device['tailscale']['unexpected'] = 'not saved'
         self.device['unknown'] = 'not saved'
         with patch.object(binding.time,'time',return_value=100):
             self.assertIsNone(self.store.bind(self.user,self.device))
-        key = hashlib.sha256(self.device['key'].encode()).hexdigest()
+        device_id = hashlib.sha256(self.device['key'].encode()).hexdigest()
+        key = hashlib.sha256((device_id+':'+self.user['id']).encode()).hexdigest()
         self.assertEqual(list(self.records()),[key])
         record = self.records()[key]
+        self.assertEqual(record['device_id'],device_id)
+        self.assertEqual(json.loads(self.path.read_text('utf-8'))['version'],2)
         self.assertEqual(record['user_id'],self.user['id'])
         self.assertEqual(record['username'],'FirstPlayer')
         self.assertEqual(record['first_seen'],100)
@@ -80,24 +99,23 @@ class DeviceBindingTests(unittest.TestCase):
         self.store.bind(renamed,self.device)
         self.assertEqual(next(iter(self.records().values()))['username'],'FirstPlayer')
 
-    def test_admin_and_edwardmu_case_variants_never_create_or_overwrite_binding(self):
-        for name in ('Admin','ADMIN','EdwardMu','edwardmu','eDwArDmU'):
-            self.store.bind({'username':name},None)
-        self.assertFalse(self.path.exists())
+    def test_exempt_names_record_shared_devices_without_overwriting_normal_owner(self):
         self.store.bind(self.user,self.device)
-        before = self.path.read_bytes()
-        for name in ('admin','EDWARDMU'):
-            self.store.bind({'id':'d'*32,'username':name},self.device)
-        self.assertEqual(self.path.read_bytes(),before)
+        original = next(iter(self.records().values()))
+        for name,account_id in (('aDmIn','d'*32),('eDwArDmU','e'*32)):
+            self.store.bind({'id':account_id,'username':name},self.device)
+        self.assertEqual(len(self.records()),3)
+        preserved = next(record for record in self.records().values() if record['user_id']==self.user['id'])
+        self.assertEqual(preserved,original)
+        with self.assertRaises(binding.DeviceBoundError):self.store.bind(self.other,self.device)
 
-    def test_exempt_accounts_do_not_read_or_replace_broken_store(self):
+    def test_all_accounts_including_exempt_fail_closed_for_broken_store(self):
         self.path.parent.mkdir()
         self.path.write_bytes(b'{bad private storage')
         before = self.path.read_bytes()
-        self.store.bind({'username':'Admin'},self.device)
-        self.store.bind({'username':'EdwardMu'},self.device)
+        for user in (self.user,{'id':'d'*32,'username':'Admin'},{'id':'e'*32,'username':'EdwardMu'}):
+            with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(user,self.device)
         self.assertEqual(self.path.read_bytes(),before)
-        with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
 
     def test_ip_change_uses_same_key_and_same_ip_other_stable_device_is_distinct(self):
         self.store.bind(self.user,self.device)
@@ -171,7 +189,7 @@ class DeviceBindingTests(unittest.TestCase):
 
     def test_duplicate_json_keys_or_invalid_records_are_not_overwritten(self):
         self.path.parent.mkdir()
-        for raw in (b'{"version":1,"version":1,"bindings":{}}',b'{"version":1,"bindings":{"bad":{}}}',b'{"version":2,"bindings":{}}'):
+        for raw in (b'{"version":1,"version":1,"bindings":{}}',b'{"version":1,"bindings":{"bad":{}}}',b'{"version":3,"bindings":{}}'):
             self.path.write_bytes(raw)
             with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
             self.assertEqual(self.path.read_bytes(),raw)
@@ -212,6 +230,114 @@ class DeviceBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):
             binding.DeviceBindings(link/'devices.json').bind(self.user,self.device)
         self.assertEqual(list(external.iterdir()),[])
+
+    def test_every_account_including_exempt_is_limited_to_two_stable_nodes(self):
+        for name in ('FirstPlayer','ADMIN','EdwardMu'):
+            with self.subTest(name=name):
+                store = binding.DeviceBindings(self.root/(name+'-two.json'))
+                user = dict(self.user,username=name)
+                store.bind(user,self.device)
+                store.bind(user,self.another_device(2))
+                before = store.path.read_bytes()
+                with self.assertRaises(binding.DeviceLimitError) as error:
+                    store.bind(user,self.another_device(3))
+                self.assertEqual(str(error.exception),'此账号已绑定两个设备，无法在新设备登录。')
+                self.assertEqual(store.path.read_bytes(),before)
+                store.bind(user,self.device)
+                self.assertEqual(len(store.public_list(user['id'])),2)
+
+    def test_other_admin_roles_are_not_exempt_from_ordinary_device_ownership(self):
+        self.store.bind(self.user,self.device)
+        with self.assertRaises(binding.DeviceBoundError):
+            self.store.bind(dict(self.other,role='admin'),self.device)
+
+    def test_exempt_first_does_not_reserve_node_against_first_ordinary_owner(self):
+        admin = {'id':'d'*32,'username':'Admin'}
+        self.store.bind(admin,self.device)
+        self.store.bind(self.user,self.device)
+        self.assertEqual(len(self.records()),2)
+        with self.assertRaises(binding.DeviceBoundError):self.store.bind(self.other,self.device)
+
+    def test_browser_and_ip_changes_on_same_node_do_not_use_an_extra_slot(self):
+        self.store.bind(self.user,self.device)
+        self.store.bind(self.user,self.another_device(2))
+        self.device['browser']['ua'] = 'A changed browser'
+        self.device['tailscale']['ip'] = '100.64.0.99'
+        self.store.bind(self.user,self.device)
+        self.assertEqual(len(self.records()),2)
+
+    def test_racing_two_new_nodes_for_last_slot_has_one_atomic_winner(self):
+        self.store.bind(self.user,self.device)
+        barrier = threading.Barrier(2)
+        outcomes = []
+        def attempt(number):
+            store = binding.DeviceBindings(self.path)
+            barrier.wait(timeout=5)
+            try:
+                store.bind(self.user,self.another_device(number))
+                outcomes.append('bound')
+            except binding.DeviceLimitError:
+                outcomes.append('limited')
+        threads = [threading.Thread(target=attempt,args=(number,)) for number in (2,3)]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(timeout=10)
+        self.assertCountEqual(outcomes,['bound','limited'])
+        self.assertEqual(len(self.records()),2)
+
+    def test_public_list_filters_copies_metadata_and_hides_internal_device_hash(self):
+        self.store.bind(self.user,self.device)
+        self.store.bind({'id':'d'*32,'username':'Admin'},self.device)
+        all_records = self.store.public_list()
+        self.assertEqual(len(all_records),2)
+        own = self.store.public_list(self.user['id'])
+        self.assertEqual(len(own),1)
+        self.assertEqual(set(own[0]),{'id','user_id','username','first_seen','last_seen','first_device','last_device'})
+        self.assertNotIn('device_id',own[0])
+        own[0]['first_device']['tailscale']['hostname'] = 'Mutated returned copy'
+        self.assertEqual(self.store.public_list(self.user['id'])[0]['first_device']['tailscale']['hostname'],'test-machine')
+        self.assertEqual(self.store.public_list('missing-account'),[])
+
+    def test_v1_migration_is_read_only_until_successful_bind_and_preserves_history(self):
+        with patch.object(binding.time,'time',return_value=100):self.store.bind(self.user,self.device)
+        with patch.object(binding.time,'time',return_value=150):self.store.bind(self.user,self.device)
+        original = next(iter(self.records().values()))
+        old_bytes = self.make_legacy()
+        listed = binding.DeviceBindings(self.path).public_list()
+        self.assertEqual(self.path.read_bytes(),old_bytes)
+        self.assertEqual(listed[0]['first_seen'],100)
+        self.assertEqual(listed[0]['last_seen'],150)
+        self.store.bind({'id':'d'*32,'username':'Admin'},self.device)
+        payload = json.loads(self.path.read_text('utf-8'))
+        self.assertEqual(payload['version'],2)
+        migrated = next(record for record in payload['bindings'].values() if record['user_id']==self.user['id'])
+        self.assertEqual(migrated,original)
+
+    def test_v1_conflict_or_write_failure_never_replaces_old_schema(self):
+        self.store.bind(self.user,self.device)
+        original = self.make_legacy()
+        with self.assertRaises(binding.DeviceBoundError):self.store.bind(self.other,self.device)
+        self.assertEqual(self.path.read_bytes(),original)
+        with patch.object(binding.os,'replace',side_effect=OSError('fixture migration failure')):
+            with self.assertRaises(ValueError):self.store.bind(self.user,self.device)
+        self.assertEqual(self.path.read_bytes(),original)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')),[])
+
+    def test_v1_two_nodes_are_counted_before_allowing_new_node(self):
+        self.store.bind(self.user,self.device)
+        self.store.bind(self.user,self.another_device(2))
+        original = self.make_legacy()
+        with self.assertRaises(binding.DeviceLimitError):self.store.bind(self.user,self.another_device(3))
+        self.assertEqual(self.path.read_bytes(),original)
+
+    def test_v2_record_id_integrity_is_checked_before_binding(self):
+        self.store.bind(self.user,self.device)
+        payload = json.loads(self.path.read_text('utf-8'))
+        record = next(iter(payload['bindings'].values()))
+        payload['bindings'] = {'f'*64:record}
+        self.path.write_text(json.dumps(payload),encoding='utf-8')
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError,binding.STORAGE_MESSAGE):self.store.bind(self.user,self.device)
+        self.assertEqual(self.path.read_bytes(),original)
 
 
 if __name__=='__main__':

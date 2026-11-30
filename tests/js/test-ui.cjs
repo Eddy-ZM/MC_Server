@@ -30,7 +30,7 @@ function deferred() { let resolve, reject; const promise = new Promise((yes, no)
 function makeEnvironment(login = true, browser = {}) {
   const elements = new Map(), events = new Map(), timers = new Map(), intervals = [], calls = [], confirms = [];
   const server = (id, can = true, state = 'stopped') => ({id, name: id === 'first' ? 'First Server' : 'Second Server', port: 25565, state, label: state === 'ended' ? '已结束' : state, can_start: can});
-  const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, user:{id:'player',username:'Player',role:'user'}, users:[{id:'player',username:'Player'}], servers: [server('first'), server('second')], routes: new Map()};
+  const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, devices:[],user:{id:'player',username:'Player',role:'user'}, users:[{id:'player',username:'Player'}], servers: [server('first'), server('second')], routes: new Map()};
   const document = {hidden: false, getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); }, createElement(tag) { return new Element(tag); }, addEventListener(name, callback) { events.set(name, callback); }};
   document.getElementById('login-form').append(new Element('button'));
   document.getElementById('new-user-form').append(new Element('button'));
@@ -42,6 +42,7 @@ function makeEnvironment(login = true, browser = {}) {
       calls.push({url, options});
       if (env.routes.has(url)) return env.routes.get(url)(options);
       if (url === '/api/users') return response({users: env.users});
+      if (url === '/api/users/devices') return response({devices:env.devices,max_devices:2});
       if (url === '/api/status') return response({csrf: 'csrf-fixture', servers: env.servers,user:env.user});
       if (url === '/api/login') return response({csrf: 'csrf-fixture',user:env.user});
       if (url.startsWith('/api/logs/')) return response({id: url.split('/').pop(), text: 'Initial log', exists: true, updated_at: 1000, truncated: false});
@@ -57,6 +58,16 @@ function makeEnvironment(login = true, browser = {}) {
 }
 function hanging(options) {
   return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => { const error = new Error('Aborted'); error.name = 'AbortError'; reject(error); }));
+}
+function content(element){return element.textContent+(element.children||[]).map(content).join('\n');}
+async function adminEnvironment(){
+  const env=makeEnvironment();await settle();env.user={id:'admin',username:'Admin',role:'admin'};
+  env.users=[{id:'player',username:'Player',role:'user'},env.user];await env.context.refreshStatus();await settle();return env;
+}
+function deviceRecord(user='player',overrides={}){
+  const first={tailscale:{node_id:'node-123',hostname:'First Laptop',os:'windows',ip:'100.100.100.10'},browser:{ua:'Fixture browser 1',platform:'Win32',language:'zh-CN',timezone:'Europe/London',screen_width:1920,screen_height:1080,color_depth:24,hardware_concurrency:16,device_memory:8,max_touch_points:0}};
+  const last={tailscale:{...first.tailscale,hostname:'Current Laptop'},browser:{...first.browser,ua:'Fixture browser 2',device_memory:16}};
+  return{id:'device-1',user_id:user,username:'Player',first_seen:1767225600,last_seen:'2026-02-01T12:00:00Z',first_device:first,last_device:last,...overrides};
 }
 
 (async () => {
@@ -224,6 +235,79 @@ function hanging(options) {
     assert.equal(select.disabled,false);assert.equal(save.disabled,false);assert.equal(env.$('user-admin').hidden,false);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
     await env.context.changeUserRole(env.users[0],'owner');assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
+  });
+  await test('device records load only on click and filter by target user id with two-device limit',async()=>{
+    const env=await adminEnvironment();env.devices=[deviceRecord(),deviceRecord('other',{id:'hidden',username:'Other',last_device:{tailscale:{hostname:'OTHER PRIVATE NODE'}}})];
+    const row=env.$('admin-users').children[0],button=row.children[3],panel=row.children[4];
+    assert.equal(button.textContent,'查看设备');assert.equal(panel.hidden,true);assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,0);
+    await button.onclick();
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,1);assert.equal(panel.hidden,false);assert.equal(panel.open,true);
+    assert.ok(content(panel).includes('设备 1/2'));assert.ok(!content(panel).includes('OTHER PRIVATE NODE'));assert.equal(button.textContent,'查看设备（1/2）');
+    await env.context.refreshStatus();await env.context.refreshStatus();
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,1,'Status refresh must never poll device records');
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices'&&call.options.method==='POST').length,0);
+  });
+  await test('device details show first and latest snapshots resource values dates and literal text safely',async()=>{
+    const env=await adminEnvironment(),record=deviceRecord();record.last_device.tailscale.hostname='<img src=x onerror=alert(1)>';
+    env.devices=[record];await env.$('admin-users').children[0].children[3].onclick();
+    const text=content(env.$('admin-users').children[0].children[4]);
+    for(const field of ['<img src=x onerror=alert(1)>','首次设备信息','最近设备信息','First Laptop','100.100.100.10','node-123','windows','Fixture browser 1','Fixture browser 2','1920 × 1080','逻辑处理器数量','浏览器报告内存（GB）','触控点数量','Europe/London','首次登录时间','最近登录时间'])assert.ok(text.includes(field),'Missing device detail '+field);
+    assert.ok(text.includes(env.get('timeLabel(1767225600000)')));
+    assert.ok(text.includes(env.get("timeLabel(Date.parse('2026-02-01T12:00:00Z'))")));
+    assert.ok(!/MAC|序列号/.test(text));
+  });
+  await test('empty and partial device records use explicit missing values and zero devices for every account',async()=>{
+    const env=await adminEnvironment();await env.$('admin-users').children[1].children[3].onclick();
+    const adminPanel=env.$('admin-users').children[1].children[4];assert.ok(content(adminPanel).includes('0/2'));assert.ok(content(adminPanel).includes('尚无设备记录'));
+    env.devices=[{id:'partial',user_id:'player',first_seen:null,last_seen:'not a timestamp',first_device:{},last_device:{}}];
+    await env.$('admin-users').children[0].children[3].onclick();
+    const panel=env.$('admin-users').children[0].children[4];assert.ok(content(panel).includes('未提供'));assert.ok(!content(panel).includes('Invalid Date'));
+    assert.ok(content(panel).includes('1/2'));
+  });
+  await test('ordinary users and anonymous callers cannot fetch device records through direct handlers',async()=>{
+    for(const signedIn of [false,true]){
+      const env=makeEnvironment(signedIn);await settle();
+      await env.context.showUserDevices({id:'player',username:'Player'},{});
+      assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,0);
+    }
+  });
+  await test('logout clears loaded private device DOM and stale device requests cannot refill it',async()=>{
+    const env=await adminEnvironment();env.devices=[deviceRecord()];
+    const row=env.$('admin-users').children[0],panel=row.children[4];await row.children[3].onclick();assert.ok(content(panel).includes('First Laptop'));
+    const pending=deferred();env.routes.set('/api/users/devices',()=>pending.promise);const loading=row.children[3].onclick();
+    env.context.loggedIn(false);assert.equal(panel.hidden,true);assert.equal(content(panel),'');assert.equal(env.$('admin-users').children.length,0);
+    pending.resolve(response({devices:[deviceRecord()],max_devices:2}));await loading;
+    assert.equal(content(panel),'');assert.equal(env.$('admin-users').children.length,0);
+  });
+  await test('administrator downgrade invalidates pending private device requests immediately',async()=>{
+    const env=await adminEnvironment(),pending=deferred();env.routes.set('/api/users/devices',()=>pending.promise);
+    const row=env.$('admin-users').children[0],panel=row.children[4],loading=row.children[3].onclick();
+    env.context.loggedIn(true,{id:'admin',username:'Admin',role:'user'});
+    assert.equal(panel.hidden,true);assert.equal(content(panel),'');assert.equal(env.$('user-admin').hidden,true);
+    pending.resolve(response({devices:[deviceRecord()],max_devices:2}));await loading;
+    assert.equal(content(panel),'');assert.equal(env.$('admin-users').children.length,0);
+  });
+  await test('device fetch errors allow explicit retry and unauthorized responses clear private data',async()=>{
+    const env=await adminEnvironment(),row=env.$('admin-users').children[0],button=row.children[3],panel=row.children[4];
+    env.routes.set('/api/users/devices',()=>response({error:'fixture unavailable'},503));await button.onclick();
+    assert.ok(content(panel).includes('fixture unavailable'));assert.equal(button.disabled,false);
+    env.routes.set('/api/users/devices',()=>response({devices:[deviceRecord()],max_devices:2}));await button.onclick();assert.ok(content(panel).includes('First Laptop'));
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,2);
+    env.user={id:'admin',username:'Admin',role:'user'};
+    env.routes.set('/api/users/devices',()=>response({error:'设备记录访问权限不足'},403));await button.onclick();await settle();
+    assert.equal(panel.hidden,true);assert.equal(content(panel),'');assert.equal(env.$('user-admin').hidden,true);
+    assert.ok(env.$('message').textContent.includes('权限不足'));
+    const expired=await adminEnvironment(),oldPanel=expired.$('admin-users').children[0].children[4];
+    expired.routes.set('/api/users/devices',()=>response({error:'登录已过期'},401));await expired.$('admin-users').children[0].children[3].onclick();
+    assert.equal(oldPanel.hidden,true);assert.equal(content(oldPanel),'');assert.equal(expired.$('login').hidden,false);
+  });
+  await test('duplicate device clicks share no extra request and replacing user rows discards stale results',async()=>{
+    const env=await adminEnvironment(),pending=deferred();env.routes.set('/api/users/devices',()=>pending.promise);
+    const row=env.$('admin-users').children[0],panel=row.children[4],loading=row.children[3].onclick();await row.children[3].onclick();
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,1);
+    await env.context.refreshUsers();pending.resolve(response({devices:[deviceRecord()],max_devices:2}));await loading;
+    assert.equal(content(panel),'');assert.equal(panel.hidden,true);
+    assert.ok(!content(env.$('admin-users')).includes('First Laptop'));
   });
   await test('anonymous user directory failure is retryable and never starts status polling',async()=>{
     const env=makeEnvironment(false);await settle();

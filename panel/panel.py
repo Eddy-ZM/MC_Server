@@ -24,7 +24,7 @@ from lifecycle import descendants, infer_finished
 from users import UserStore
 from player_identity import creator_from_logs
 from log_encoding import decode_log_bytes
-from device_binding import DeviceBindings, DeviceBoundError
+from device_binding import DeviceBindings, DeviceBoundError, DeviceLimitError
 from tailscale_devices import TailscaleDevices, DeviceIdentityUnavailable
 
 BASE = Path(__file__).resolve().parent
@@ -562,7 +562,7 @@ class Application:
             if len(self.sessions) >= 100:
                 return 503, None, None
             identity = None
-            if self.devices and user['username'].casefold() not in {'admin','edwardmu'}:
+            if self.devices:
                 identity = self.device_resolver.resolve(ip)
                 identity['browser'] = dict(device or {}, ua=user_agent[:512])
                 self.devices.bind(user, identity)
@@ -627,6 +627,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in self.app.assets:
             kind, data = self.app.assets[self.path]
             return self.respond(200, data, kind)
+        if self.path == '/api/users/devices':
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
+            if not session:
+                return self.respond(401, {'error':'请先登录'})
+            try:
+                with self.app.users.lock:
+                    user = self.app.users.get(session['user_id'])
+                    if not user or user['role'] != 'admin':
+                        return self.respond(403, {'error':'只有管理员可以查看用户设备信息'})
+                    records = self.app.devices.public_list() if self.app.devices else []
+                    return self.respond(200, {'devices':records, 'max_devices':2})
+            except (ValueError,OSError):
+                return self.respond(503, {'error':'设备信息暂时无法安全读取'})
         if self.path == '/api/users':
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             admin = bool(session and session.get('user', {}).get('role') == 'admin')
@@ -728,6 +741,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''))
             except DeviceBoundError:
                 return self.respond(403, {'code':'device_bound','error':'此设备已绑定其他账号，无法登录；Admin 和 EdwardMu 不受此限制。'})
+            except DeviceLimitError:
+                return self.respond(403, {'code':'device_limit','error':'此账号已绑定两个设备，无法在新设备登录。'})
             except DeviceIdentityUnavailable as error:
                 return self.respond(403, {'code':'device_unverified','error':str(error)})
             except (ValueError, OSError):
