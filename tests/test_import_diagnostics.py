@@ -133,6 +133,29 @@ class ImportDiagnosticTests(unittest.TestCase):
         failed=diagnose_failure({'startup_failure':'依赖文件校验失败，请重新导入'})
         self.assertEqual(failed['code'],'dependency_download')
 
+    def test_unknown_pipeline_phase_errors_are_not_claimed_as_game_startup_crashes(self):
+        phases={'analyzing':('analysis_failure','分析'), 'preparing':('preparation_failure','准备'),
+                'packaging':('client_packaging_failure','客户端下载'), 'registering':('registration_failure','登记')}
+        for stage,(code,title_part) in phases.items():
+            with self.subTest(stage=stage):
+                report=diagnose_failure({'startup_failure':'整合包元数据无法安全分析；文件 /private/config.json；password=private-value',
+                                         'stage':stage,'log_tail':''})
+                self.assertEqual(report['code'],code);self.assertNotEqual(report['code'],'server_crash')
+                self.assertIn(title_part,report['title']);self.assertIn('整合包元数据无法安全分析',report['details'])
+                self.assertNotIn('/private/config',report['details']);self.assertNotIn('private-value',report['details'])
+                self.assertEqual(public_diagnosis(report),report)
+        configured=diagnose_failure({'startup_failure':'主机未配置 CurseForge API','stage':'preparing'})
+        self.assertEqual(configured['code'],'download_configuration')
+        download=diagnose_failure({'startup_failure':'依赖文件校验失败','stage':'packaging'})
+        self.assertEqual(download['code'],'dependency_download')
+
+    def test_testing_stage_keeps_real_startup_class_and_generic_crash_diagnosis(self):
+        for failure,code in [('服务端启动异常：Caught exception from Tombstone (tombstone)；java.lang.NoClassDefFoundError: net/minecraft/client/multiplayer/WorldClient','client_only_class'),
+                             ('服务端启动异常：Caught exception from Fixture (fixture)；java.lang.IllegalStateException: invalid state','server_crash')]:
+            with self.subTest(code=code):
+                report=diagnose_failure({'stage':'testing','startup_failure':failure,'log_tail':''})
+                self.assertEqual(report['code'],code)
+
     def test_persisted_report_is_allowlisted_redacted_and_bounded_again(self):
         report={'code':'server_crash','title':'标题'+'x'*300,'summary':'password=hidden-summary',
                 'mod':'file "C:/Users/private/mod.jar"',

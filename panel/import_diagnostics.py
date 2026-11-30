@@ -105,6 +105,17 @@ def diagnose_failure(outcome, analysis=None):
     log = _text(outcome.get('log_tail'))
     startup = _text(outcome.get('startup_failure'), 4096)
     block, fatal = _evidence(log, startup)
+    phase = outcome.get('stage') if isinstance(outcome.get('stage'), str) else ''
+    phases = {
+        'analyzing':('analysis_failure', '整合包分析未完成', '整合包结构或版本信息未能完成分析，尚未进行开服测试。'),
+        'preparing':('preparation_failure', '服务端准备未完成', '服务端文件或运行环境准备步骤未完成，尚未进行开服测试。'),
+        'packaging':('client_packaging_failure', '客户端下载制作未完成', '客户端文件整理或压缩步骤未完成。'),
+        'registering':('registration_failure', '服务器登记未完成', '开服测试后的服务器目录、访问名单或登记步骤未完成。'),
+    }
+    # _pipeline also uses startup_failure to carry PackError text from phases
+    # that do not run the game. Such a string is not evidence of a server crash.
+    if phase in phases:
+        fatal = False
     mod_match = re.search(r'Caught exception from\s+([^\r\n；]+)', block)
     mod = _public(mod_match[1].strip(), 160) if mod_match else ''
 
@@ -178,6 +189,11 @@ def diagnose_failure(outcome, analysis=None):
         if re.search(r'AccessDeniedException|PermissionError|Access is denied', evidence, re.I):
             return report('file_access', '文件访问被拒绝', '本次任务无法访问所需文件或目录。',
                           ['请管理员检查任务目录及指定运行时的隔离访问权限。', '不要放开整个主机磁盘权限；只修正该任务必需的访问。'])
+    if phase in phases:
+        code, title, summary = phases[phase]
+        return report(code, title, summary,
+                      ['请管理员核对下方具体错误和当前阶段所需的文件或设置。',
+                       '保留原始包和任务日志，确认原因后再重新提交。'], details=startup or block)
     if fatal:
         return report('server_crash', '服务端启动崩溃', (mod+'：' if mod else '')+'本次测试记录了明确的服务端致命异常。',
                       ['请管理员核对下方首个异常和对应模组版本，匹配已验证的修复方案。', '没有验证过的修复时保留原包与日志，人工确认后重新测试。'])
