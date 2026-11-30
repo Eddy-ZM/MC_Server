@@ -1,0 +1,22 @@
+{
+  "server_root": "D:\\MinecraftServer",
+  "port": 8765,
+  "subnet": "100.64.0.0/10",
+  "bind_addresses": [
+    "127.0.0.1",
+    "100.100.100.100"
+  ],
+  "salt": "GENERATED_BY_INITIALIZE_SCRIPT",
+  "password_hash": "GENERATED_BY_INITIALIZE_SCRIPT",
+  "servers": [
+    {
+      "id": "example",
+      "name": "Example Pack 1.0 Fabric0.16.10",
+      "cwd": "D:\\MinecraftServer\\Example_(25565)",
+      "script": "D:\\MinecraftServer\\Example_(25565)\\run.bat",
+      "java": "C:\\Java\\jdk-17\\bin\\java.exe",
+      "port": 25565,
+      "args": []
+    }
+  ]
+}

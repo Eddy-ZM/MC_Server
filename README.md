@@ -1,0 +1,90 @@
+# Minecraft Server Panel
+
+Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后可以启动服务器、查看只读日志、预约一分钟后保存关服，以及下载可导入 CurseForge 的客户端 ZIP。服务端文件仅留在主机，不提供服务端压缩包下载。
+
+© 2026 Ziwen Mu
+
+## 已实现
+
+- 每次面板启动扫描 `D:\MinecraftServer`，识别手动加入的服务端；不会自动启动游戏服务器。
+- 同步网页启动和主机直接启动的服务器状态；日志不能输入命令。
+- 启动前确认；运行后显示红色“关服”按钮。一分钟倒计时可取消；有人在线时阻止关服并显示“服务器安全策略中心”。
+- 完成关服后只显示一次顶部横幅，3 秒消失；卡片和重新登录不显示历史完成提示。
+- 登录后每 3 秒刷新状态；日期为日/月/年。导入和首次加载提供加载状态及超时重试。
+- 导入 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ、TGZ；支持有可靠版本信息的服务端包，以及 CurseForge、Modrinth、Prism/MultiMC、HMCL/PCL、原始客户端实例。
+- 分析 Minecraft 和加载器版本，准备原版、Forge、NeoForge、Fabric 服务端，隔离启动测试并验证保存退出，通过后才登记。
+- 创建 `D:\MinecraftServer\项目名称_(端口)`；自动递增端口并避开游戏/RCON 冲突；RCON 端口为游戏端口加 20；正式配置启用正版验证。
+- 生成 CurseForge `manifest.json` + `overrides/` 客户端 ZIP，保留客户端专用模组，过滤账号、日志、存档及主机信息。下载要求登录，支持断点续传。
+
+“任何形式”受可靠元数据、完整依赖及模组兼容性约束。加密/分卷压缩包、缺少加载器版本、依赖不能下载、只适用于客户端的整合包，会明确失败，不会注册半成品。Quilt 可识别，但尚不自动制作服务端。RAR/7Z 需要安装可信的 7-Zip；只有下载 ID 的 CurseForge 包需要 API 密钥。客户端 ZIP 结构和校验已测试，尚未用 CurseForge 图形界面逐个导入、启动游戏。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `panel/` | Python 后端、静态前端、隔离执行器 |
+| `scripts/` | 初始化、专用 Java/网络隔离配置、认证网络策略 |
+| `tests/` | 后端测试和 Node 前端行为测试 |
+| `config.example.json` | 配置字段示例，不是可直接使用的生产配置 |
+| `docs/curseforge-api.md` | 密钥申请和主机配置 |
+| `docs/validation.md` | 验证范围和限制 |
+
+仓库没有生产密码、API 密钥、TLS 私钥、玩家数据、模组 JAR 或整合包。
+
+## 安装到另一台 Windows 主机
+
+当前部署脚本以 `D:\MinecraftStartPanel`、`D:\MinecraftServer`、`D:\MinecraftImportWork` 和 `D:\MinecraftClientDownloads` 为默认布局。Python 3.12、PowerShell 7.2+、Node.js（测试用）、Tailscale、7-Zip 及需要的 Java 版本须先安装。Java 17 和 21 是导入执行器的最低准备要求，旧包还需要 Java 8。
+
+1. 克隆仓库，在 PowerShell 7 中安装依赖并初始化。将示例 IP 换成主机自己的 Tailscale IPv4：
+
+   ```powershell
+   python -m pip install -r requirements.txt
+   .\scripts\initialize.ps1 -TailscaleAddress 100.100.100.100
+   ```
+
+   初始化交互设置网站密码并生成证书，拒绝覆盖已有 `config.json`。安装副本中的示例 IP 会被替换。私有文件夹只允许当前用户、SYSTEM 和管理员访问。不要把初始化后的目录提交到 Git。
+
+2. 检查安装副本 `D:\MinecraftStartPanel\setup-import-worker.ps1` 中的 Java 路径，改为实际受信任的本机 Java 安装。管理员 PowerShell 中运行以下两条命令，依次配置专用执行器和正版认证网络策略：
+
+   ```powershell
+   & 'D:\MinecraftStartPanel\setup-import-worker.ps1' -EnableProductionFirewall
+   & 'D:\MinecraftStartPanel\enable-import-auth-admin.ps1'
+   ```
+
+   脚本复制独立 Java、配置防火墙和受保护的 SYSTEM 网络代理任务。请先阅读脚本再在另一台主机执行；不要用脚本编辑器覆盖受保护的 Program Files 副本。脚本执行失败时修复报告的原因，不要手工把隔离验证标记改成成功。
+
+3. 为面板所用 `python.exe`/`pythonw.exe` 设置 Windows 入站规则：TCP 8765、本地地址为该 Tailscale IPv4、远程地址为 `100.64.0.0/10`、接口为 Tailscale。给游戏服务器设置对应游戏端口的 Tailscale 入站规则。不要把 RCON 开给玩家。
+
+4. 用安装依赖的同一 Python 先在前台启动以检查错误：
+
+   ```powershell
+   python D:\MinecraftStartPanel\panel.py
+   ```
+
+   浏览器访问 `https://主机TailscaleIPv4:8765/`。将生成的 `public-certificate.cer` 交给受信任的玩家并在其系统信任存储中安装；macOS 可使用“钥匙串访问”。**仅分发公有证书，不分发 `private-key.pem`。** 证书一年有效，更新后需重新分发。
+
+5. 首次启动可扫描已有服务端；也可登录后上传新包。需要手动配置时，参照 `config.example.json` 的 `servers` 条目使用实际路径、Java 和端口。不要直接使用示例密码哈希。后台运行可使用同一 Python 的 `pythonw.exe D:\MinecraftStartPanel\launcher.py`，并在 Windows 登录时启动它；仓库不会自动安装登录启动项。
+
+路径自定义尚未覆盖全部管理员脚本；采用其他磁盘布局前必须同步修改脚本中的固定路径。现有服务端配置的变更需要其下次正常启动才生效。面板启动或更新不会重启游戏服务器。
+
+## 使用与隔离边界
+
+项目名称可留空自动生成；自填需包含“整合包名 + 版本号 + 所用 Forge/Fabric 版本号”。格式不完整时提示变红并阻止创建；Windows 文件夹不允许的字符替换为下划线。
+
+上传文件不能作为主机用户执行 BAT、PowerShell 或任意安装器。新包先进行路径、链接、体积和元数据检查，随后通过 AppContainer 和 JobObject 运行受限 Java。测试阶段禁网并使用一次性测试世界，测试通过后正式配置启用 `online-mode=true`。正式隔离服只允许所需官方认证公网地址段的 HTTPS，阻止主机/LAN 出站；这也可能使依赖其他网络服务的模组不可用。原有手动安装的服务器保持其原有进程方式，不会因此自动变成隔离服。
+
+服务端登记和客户端目录发布采用回滚流程。网页仅有固定的客户端文件 ID 下载入口；没有服务端压缩包下载入口。仓库中的 `build_server_export` 是主机内部工具，不接入网页。
+
+## 测试
+
+在 Windows 和项目根目录执行。测试使用临时目录和进程替身，不会启动实际已有的服务器：
+
+```powershell
+$env:PYTHONPATH = (Join-Path $PWD 'panel')
+python -m unittest discover -s tests -p 'test_*.py' -q
+node tests/js/test-ui.cjs
+node tests/js/test-import-ui.cjs
+node tests/js/test-loading-ui.cjs
+```
+
+真实隔离开服、网络规则、TLS/Tailscale 和下载检查属于部署验证，不由仓库单元测试替代，详见 [验证记录](docs/validation.md)。

@@ -1,0 +1,310 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname, '..','..','panel', 'app.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '..','..','panel', 'index.html'), 'utf8');
+
+class Element {
+  constructor(tag = 'div') {
+    this.tagName = tag; this.children = []; this.hidden = false; this.disabled = false;
+    this.checked = true; this.value = ''; this.textContent = ''; this.className = '';
+    this.scrollTop = 0; this.scrollHeight = 1000; this.clientHeight = 200;
+    this.open = false; this.showCount = 0;
+  }
+  append(...nodes) { for (const node of nodes) { node.parentNode = this; this.children.push(node); } }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); }
+  querySelector(tag) { return this.children.find(child => child.tagName === tag); }
+  setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
+  showModal() { this.open = true; this.showCount++; }
+  close() { this.open = false; }
+  set innerHTML(value) { throw new Error('Untrusted HTML rendering is forbidden'); }
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const response = (data, status = 200) => ({ok: status < 400, status, json: async () => data});
+function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return {promise, resolve, reject}; }
+function makeEnvironment(login = true) {
+  const elements = new Map(), events = new Map(), timers = new Map(), intervals = [], calls = [], confirms = [];
+  const server = (id, can = true, state = 'stopped') => ({id, name: id === 'first' ? 'First Server' : 'Second Server', port: 25565, state, label: state === 'ended' ? '已结束' : state, can_start: can});
+  const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, servers: [server('first'), server('second')], routes: new Map()};
+  const document = {hidden: false, getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); }, createElement(tag) { return new Element(tag); }, addEventListener(name, callback) { events.set(name, callback); }};
+  document.getElementById('login-form').append(new Element('button'));
+  let nextTimer = 0;
+  const context = vm.createContext({document, window: {confirm(text) { confirms.push(text); return env.confirmValue; }}, AbortController,
+    setTimeout(callback, milliseconds) { const id = ++nextTimer; timers.set(id, {callback, milliseconds}); return id; },
+    clearTimeout(id) { timers.delete(id); }, setInterval(callback) { intervals.push(callback); return ++nextTimer; },
+    fetch: async (url, options) => {
+      calls.push({url, options});
+      if (env.routes.has(url)) return env.routes.get(url)(options);
+      if (url === '/api/status') return response({csrf: 'csrf-fixture', servers: env.servers});
+      if (url === '/api/login') return response({csrf: 'csrf-fixture'});
+      if (url.startsWith('/api/logs/')) return response({id: url.split('/').pop(), text: 'Initial log', exists: true, updated_at: 1000, truncated: false});
+      if (url === '/api/start') return response({message: '已启动'}, 202);
+      if (url === '/api/logout') return response({});
+      throw new Error('Unexpected endpoint: ' + url);
+    }});
+  vm.runInContext(source, context, {filename: 'app.js'});
+  if (login) vm.runInContext('loggedIn(true); void refreshStatus();', context);
+  env.context = context; env.$ = id => document.getElementById(id); env.get = expression => vm.runInContext(expression, context);
+  env.fireTimeout = () => { const timer = [...timers.values()].find(item => item.milliseconds === 10000); assert.ok(timer, 'Missing 10-second request timeout'); timer.callback(); };
+  return env;
+}
+function hanging(options) {
+  return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => { const error = new Error('Aborted'); error.name = 'AbortError'; reject(error); }));
+}
+
+(async () => {
+  let passed = 0;
+  async function test(name, run) { await run(); passed++; console.log('PASS: ' + name); }
+  await test('anonymous page makes no status or log requests until login and stops after logout', async () => {
+    const env = makeEnvironment(false); await settle();
+    for (const tick of env.intervals) tick();
+    env.events.get('visibilitychange')(); await env.context.refreshStatus(true); await settle();
+    assert.equal(env.calls.length, 0);
+    await env.$('login-form').onsubmit({preventDefault(){}, currentTarget:env.$('login-form')});
+    assert.equal(env.calls.filter(c => c.url === '/api/status').length, 1);
+    await env.$('logout').onclick(); const count = env.calls.length;
+    for (const tick of env.intervals) tick(); env.events.get('visibilitychange')(); await settle();
+    assert.equal(env.calls.length, count);
+  });
+  await test('timestamps use numeric day/month/year and fixed 24-hour time', async () => {
+    const env = makeEnvironment(); await settle();
+    assert.equal(env.get('timeLabel(new Date(2026, 1, 1, 3, 4, 5).getTime())'), '01/02/2026 03:04:05');
+    assert.ok(!source.includes('toLocaleString') && !source.includes('toLocaleTimeString'));
+  });
+  await test('historical completed shutdowns stay absent from cards and never show a login banner',async()=>{
+    const env=makeEnvironment();await settle();
+    env.servers[0].shutdown={status:'completed',deadline:1000,message:'服务器已保存并关闭'};
+    await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').shutdownInfo.textContent"),'');
+    assert.equal(env.get("cards.get('first').shutdownInfo.hidden"),true);
+    assert.equal(env.$('shutdown-toast').hidden,true);
+  });
+  await test('observed shutdown completion shows one three-second banner then disappears without replay',async()=>{
+    const env=makeEnvironment();await settle();const deadline=Date.now()/1000+60;
+    env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};
+    await env.context.refreshStatus();
+    env.servers[0].shutdown={status:'completed',deadline,message:'服务器已保存并关闭'};
+    await env.context.refreshStatus();
+    assert.equal(env.$('shutdown-toast').hidden,false);
+    assert.ok(env.$('shutdown-toast').textContent.includes('First Server')&&env.$('shutdown-toast').textContent.includes('服务器已保存并关闭'));
+    const timers=[...env.timers.values()].filter(item=>item.milliseconds===3000);
+    assert.equal(timers.length,1);timers[0].callback();
+    assert.equal(env.$('shutdown-toast').hidden,true);
+    await env.context.refreshStatus();await env.context.refreshStatus();
+    assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.get("cards.get('first').shutdownInfo.hidden"),true);
+  });
+  await test('logout clears shutdown banner and completed history never reappears on next login',async()=>{
+    const env=makeEnvironment();await settle();const deadline=Date.now()/1000;
+    env.servers[0].shutdown={status:'stopping',deadline,message:'Saving'};await env.context.refreshStatus();
+    env.servers[0].shutdown={status:'completed',deadline,message:'服务器已保存并关闭'};await env.context.refreshStatus();
+    assert.equal(env.$('shutdown-toast').hidden,false);
+    env.context.loggedIn(false);assert.equal(env.$('shutdown-toast').hidden,true);
+    env.context.loggedIn(true);await env.context.refreshStatus();
+    assert.equal(env.$('shutdown-toast').hidden,true);
+  });
+  await test('available client uses same-origin ZIP link and missing or untrusted URL is disabled', async () => {
+    const env = makeEnvironment(); await settle();
+    env.servers[0].client = {name:'First Client',version:'1.0',size:1073741824,download_url:'/api/downloads/first'};
+    await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').download.href"), '/api/downloads/first');
+    assert.ok(env.get("cards.get('first').download.textContent").includes('CurseForge'));
+    assert.ok(env.get("cards.get('first').download.textContent").includes('1.00 GB'));
+    assert.equal(env.get("cards.get('second').download.href"), undefined);
+    env.servers[0].client.download_url = 'https://untrusted.invalid/file.zip';
+    await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').download.href"), undefined);
+    assert.equal(env.calls.filter(c=>c.options.method==='POST').length, 0);
+  });
+  await test('server archive metadata never produces a public download control',async()=>{
+    const env=makeEnvironment();await settle();
+    env.servers[0].server_download={size:1024,download_url:'/api/server-downloads/first'};
+    await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').serverDownload"),undefined);
+    assert.ok(!source.includes('/api/server-downloads/'));
+  });
+  await test('shutdown cancellation confirmation sends no request and offline servers cannot stop', async () => {
+    const env = makeEnvironment(); await settle();
+    assert.equal(env.get("cards.get('first').stop.hidden"),true);
+    await env.context.shutdownServer('first');
+    assert.equal(env.confirms.length, 0);
+    env.servers[0].can_stop = true; env.servers[0].can_start = false;
+    await env.context.refreshStatus(); env.confirmValue = false;
+    assert.equal(env.get("cards.get('first').stop.hidden"),false);
+    assert.equal(env.get("cards.get('first').stop.textContent"),'关服');
+    await env.context.shutdownServer('first');
+    assert.ok(env.confirms[0].includes('First Server') && env.confirms[0].includes('1 分钟'));
+    assert.equal(env.calls.filter(c=>c.url==='/api/shutdown').length, 0);
+  });
+  await test('confirmed shutdown submits once, shows countdown and allows cancellation', async () => {
+    const env = makeEnvironment(); await settle();
+    env.servers[0].can_stop = true; env.servers[0].can_start = false;
+    await env.context.refreshStatus(); const pending = deferred();
+    env.routes.set('/api/shutdown',()=>pending.promise);
+    const task = env.context.shutdownServer('first');
+    await env.context.shutdownServer('first');
+    assert.equal(env.calls.filter(c=>c.url==='/api/shutdown').length, 1);
+    const plan = {status:'scheduled',deadline:Date.now()/1000+60,message:'Scheduled'};
+    env.servers[0].shutdown = plan; env.servers[0].can_stop = false;
+    pending.resolve(response(plan,202)); await task;
+    assert.equal(env.get("cards.get('first').stop.textContent"), '取消关服');
+    assert.equal(env.get("cards.get('first').start.disabled"), true);
+    assert.ok(env.get("cards.get('first').shutdownInfo.textContent").startsWith('01:00'));
+    const count = env.calls.length;
+    plan.deadline = Date.now()/1000+49.5;
+    env.context.refreshShutdownCountdown();
+    assert.ok(env.get("cards.get('first').shutdownInfo.textContent").startsWith('00:50'));
+    assert.equal(env.calls.length, count);
+    env.routes.set('/api/cancel-shutdown',()=>{
+      const result={status:'cancelled',deadline:plan.deadline,message:'Cancelled'};
+      env.servers[0].shutdown=result; env.servers[0].can_stop=true;
+      return response(result);
+    });
+    await env.context.shutdownServer('first');
+    assert.equal(env.calls.filter(c=>c.url==='/api/cancel-shutdown').length,1);
+    assert.equal(env.get("cards.get('first').stop.textContent"),'关服');
+    assert.equal(env.get('shutdownBusy'),false);
+  });
+  await test('stopping disables controls and shutdown timeout does not stop status refresh', async () => {
+    const env=makeEnvironment(); await settle();
+    env.servers[0].can_stop=true; env.servers[0].can_start=false;
+    await env.context.refreshStatus(); env.routes.set('/api/shutdown',hanging);
+    const task=env.context.shutdownServer('first'); env.fireTimeout(); await task;
+    assert.equal(env.get('shutdownBusy'),false);
+    assert.ok(env.$('message').textContent.includes('结果暂时未知'));
+    env.servers[0].shutdown={status:'stopping',deadline:Date.now()/1000,message:'Saving'};
+    await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').stop.disabled"),true);
+    assert.equal(env.get("cards.get('first').start.disabled"),true);
+    assert.equal(env.get("cards.get('first').stop.textContent"),'正在关服…');
+  });
+  await test('online-player policy shows exact safety modal without scheduling or retrying', async () => {
+    const env=makeEnvironment(); await settle();
+    env.servers[0].can_stop=true; env.servers[0].can_start=false;
+    await env.context.refreshStatus();
+    env.routes.set('/api/shutdown',()=>response({code:'players_online',title:'untrusted title',error:'untrusted body'},409));
+    await env.context.shutdownServer('first');
+    assert.equal(env.$('safety-policy').open,true);
+    assert.equal(env.$('safety-title').textContent,'服务器安全策略中心');
+    assert.equal(env.$('safety-content').textContent,'服务器正在使用，请等待玩家全部退出后关闭。');
+    assert.equal(env.calls.filter(c=>c.url==='/api/shutdown').length,1);
+    assert.equal(env.get("cards.get('first').server.shutdown"),undefined);
+    assert.equal(env.get('shutdownBusy'),false);
+    const before=env.calls.length;
+    env.$('close-safety').onclick();
+    assert.equal(env.$('safety-policy').open,false);
+    assert.equal(env.calls.length,before);
+  });
+  await test('players returning during an observed countdown trigger the safety modal only once', async () => {
+    const env=makeEnvironment(); await settle();
+    const deadline=Date.now()/1000+60;
+    env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};
+    await env.context.refreshStatus();
+    env.servers[0].shutdown={status:'cancelled',deadline,code:'players_online',message:'服务器正在使用，请等待玩家全部退出后关闭。'};
+    await env.context.refreshStatus();
+    assert.equal(env.$('safety-policy').showCount,1);
+    env.$('close-safety').onclick();
+    await env.context.refreshStatus(); await env.context.refreshStatus();
+    assert.equal(env.$('safety-policy').showCount,1);
+    assert.equal(env.$('safety-policy').open,false);
+  });
+  await test('historical safety cancellation does not show a new modal on login', async () => {
+    const env=makeEnvironment(); await settle();
+    env.servers[0].shutdown={status:'cancelled',deadline:1000,code:'players_online',message:'Old cancellation'};
+    await env.context.refreshStatus();
+    assert.equal(env.$('safety-policy').showCount,0);
+    assert.ok(html.includes('<dialog id="safety-policy"'));
+    assert.ok(html.includes('服务器安全策略中心'));
+  });
+  await test('confirmation cancellation never posts a start request', async () => {
+    const env = makeEnvironment(); await settle(); env.confirmValue = false;
+    await env.context.startServer('first');
+    assert.equal(env.calls.filter(call => call.url === '/api/start').length, 0);
+    assert.ok(env.confirms[0].includes('First Server'));
+    assert.equal(env.get('launchBusy'), false);
+  });
+  await test('confirmation posts exactly once and double click is blocked', async () => {
+    const env = makeEnvironment(); await settle(); const pending = deferred();
+    env.routes.set('/api/start', () => pending.promise);
+    const start = env.context.startServer('first');
+    await env.context.startServer('first');
+    assert.equal(env.calls.filter(call => call.url === '/api/start').length, 1);
+    pending.resolve(response({message: '已启动'}, 202)); await start; await settle();
+    const post = env.calls.find(call => call.url === '/api/start');
+    assert.equal(post.options.method, 'POST'); assert.deepEqual(JSON.parse(post.options.body), {id: 'first'});
+    assert.equal(env.get('launchBusy'), false); assert.ok(!env.$('log-viewer').hidden);
+  });
+  await test('status request timeout releases lock and later stopped/ended status restores same card', async () => {
+    const env = makeEnvironment(); await settle(); const card = env.get("cards.get('first').card");
+    env.routes.set('/api/status', hanging);
+    const request = env.context.refreshStatus(); env.fireTimeout(); await request;
+    assert.equal(env.get('statusBusy'), false); assert.ok(env.$('status-updated').textContent.includes('超时'));
+    env.routes.delete('/api/status'); env.servers = [env.server('first', false, 'running')]; await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').start.disabled"), true);
+    env.servers = [env.server('first', true, 'ended')]; await env.context.refreshStatus();
+    assert.equal(env.get("cards.get('first').start.disabled"), false);
+    assert.equal(env.get("cards.get('first').status.textContent"), '已结束');
+    assert.equal(env.get("cards.get('first').card"), card);
+  });
+  await test('start timeout reports unknown result and leaves status refresh operational', async () => {
+    const env = makeEnvironment(); await settle(); env.routes.set('/api/start', hanging);
+    const start = env.context.startServer('first'); env.fireTimeout(); await start;
+    assert.equal(env.get('launchBusy'), false); assert.equal(env.get('statusBusy'), false);
+    assert.ok(env.$('message').textContent.includes('结果暂时未知'));
+    assert.ok(env.$('message').textContent.includes('请勿盲目重复点击'));
+    assert.ok(env.$('status-updated').textContent.startsWith('状态更新于'));
+  });
+  await test('logs use GET and literal text, preserve scroll, and honor auto-refresh switch', async () => {
+    const env = makeEnvironment(); await settle(); const pane = env.$('log-text');
+    env.routes.set('/api/logs/first', () => response({text: '<img src=x onerror=alert(1)>', exists: true, updated_at: 1, truncated: true}));
+    env.context.selectLogs('first'); await settle();
+    assert.equal(pane.textContent, '<img src=x onerror=alert(1)>');
+    const logCall = env.calls.find(call => call.url === '/api/logs/first');
+    assert.equal(logCall.options.method, undefined); assert.equal(logCall.options.body, undefined);
+    pane.scrollTop = 150;
+    env.routes.set('/api/logs/first', () => response({text: 'new lines', exists: true, updated_at: 2}));
+    await env.context.refreshLogs(true); assert.equal(pane.scrollTop, 150);
+    pane.scrollTop = 790;
+    env.routes.set('/api/logs/first', () => response({text: 'newer lines', exists: true, updated_at: 3}));
+    await env.context.refreshLogs(true); assert.equal(pane.scrollTop, pane.scrollHeight);
+    env.$('auto-logs').checked = false; const count = env.calls.length;
+    await env.context.refreshLogs(); assert.equal(env.calls.length, count);
+    await env.context.refreshLogs(true); assert.equal(env.calls.length, count + 1);
+  });
+  await test('switching servers ignores stale log response and loads selected server', async () => {
+    const env = makeEnvironment(); await settle(); const pending = deferred();
+    env.routes.set('/api/logs/first', () => pending.promise);
+    env.routes.set('/api/logs/second', () => response({text: 'SECOND_SERVER', exists: true}));
+    env.context.selectLogs('first'); env.context.selectLogs('second');
+    pending.resolve(response({text: 'STALE_FIRST_SERVER', exists: true})); await settle(); await settle();
+    assert.equal(env.$('log-text').textContent, 'SECOND_SERVER');
+    assert.ok(env.$('log-title').textContent.includes('Second Server'));
+    assert.equal(env.get('logsBusy'), false);
+  });
+  await test('log timeout releases lock and can refresh again', async () => {
+    const env = makeEnvironment(); await settle(); env.routes.set('/api/logs/first', hanging);
+    env.context.selectLogs('first'); env.fireTimeout(); await settle();
+    assert.equal(env.get('logsBusy'), false);
+    env.routes.delete('/api/logs/first'); await env.context.refreshLogs(true);
+    assert.equal(env.$('log-text').textContent, 'Initial log');
+  });
+  await test('logout clears logs and stale replies cannot repopulate them', async () => {
+    const env = makeEnvironment(); await settle(); const pending = deferred();
+    env.routes.set('/api/logs/first', () => pending.promise); env.context.selectLogs('first');
+    await env.$('logout').onclick(); pending.resolve(response({text: 'PRIVATE_OLD_LOG', exists: true})); await settle();
+    assert.equal(env.$('log-text').textContent, ''); assert.equal(env.$('log-viewer').hidden, true);
+    assert.equal(env.get('cards.size'), 0); assert.equal(env.get('authenticated'), false);
+  });
+  await test('visible tab refreshes status and UI includes readonly log and author footer', async () => {
+    const env = makeEnvironment(); await settle(); const before = env.calls.filter(call => call.url === '/api/status').length;
+    env.events.get('visibilitychange')(); await settle();
+    assert.equal(env.calls.filter(call => call.url === '/api/status').length, before + 1);
+    assert.ok(html.includes('© 2026 Ziwen Mu')); assert.ok(html.includes('不支持输入或执行指令'));
+    assert.ok(!/contenteditable|<textarea|id="command"/.test(html));
+  });
+  console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
+})().catch(error => { console.error(error); process.exitCode = 1; });

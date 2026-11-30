@@ -1,0 +1,800 @@
+"""Start-only Minecraft LAN gateway. No file browser or command/console API."""
+import ctypes
+import hashlib
+import hmac
+import http.server
+import ipaddress
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from downloads import DownloadCatalog
+from external import ExternalDiscovery, canonical, psutil
+from rcon_shutdown import ShutdownScheduler
+from lifecycle import descendants, infer_finished
+
+BASE = Path(__file__).resolve().parent
+LOG = logging.getLogger('mc-start')
+MAX_LOG_BYTES = 65536
+MAX_LOG_LINES = 200
+IMPORT_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def format_log_dates(text):
+    """Normalize existing log dates without inventing dates for time-only lines."""
+    def iso(match):
+        try:
+            return datetime.strptime(match[0], '%Y-%m-%d').strftime('%d/%m/%Y')
+        except ValueError:
+            return match[0]
+    def chinese(match):
+        try:
+            return datetime(int(match[3]), int(match[2]), int(match[1])).strftime('%d/%m/%Y')
+        except ValueError:
+            return match[0]
+    def english(match):
+        months = {'jan':1,'feb':2,'mar':3,'apr':4,'may':5,'jun':6,'jul':7,'aug':8,'sep':9,'oct':10,'nov':11,'dec':12}
+        try:
+            return datetime(int(match[3]), months[match[2].lower()], int(match[1])).strftime('%d/%m/%Y')
+        except (ValueError, KeyError):
+            return match[0]
+    text = re.sub(r'(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)', iso, text)
+    text = re.sub(r'(?<!\d)(\d{2})(\d{1,2})月(\d{4})(?!\d)', chinese, text)
+    return re.sub(r'(?i)(?<!\d)(\d{2})[ -]?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ -]?(\d{4})(?!\d)', english, text)
+
+
+def checked_log_path(cwd, relative):
+    """Only a fixed, ordinary file beneath this specific server may be read."""
+    root = Path(cwd)
+    candidate = root / relative
+    if root.resolve(strict=True) != root or not candidate.resolve().is_relative_to(root):
+        raise PermissionError('Unsafe log location')
+    for component in (root, *[root.joinpath(*relative.parts[:i]) for i in range(1, len(relative.parts) + 1)]):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if component.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise PermissionError('Reparse points are not log sources')
+    return candidate
+
+
+def redact_log(text, properties):
+    """Mask configured RCON credentials and common credential-bearing log fields."""
+    def unescape(value):
+        def replace(match):
+            item = match.group(1)
+            if item.startswith('u') and len(item) == 5:
+                return chr(int(item[1:], 16))
+            return {'t': '\t', 'r': '\r', 'n': '\n', 'f': '\f'}.get(item, item)
+        return re.sub(r'\\(u[0-9a-fA-F]{4}|.)', replace, value)
+    # Java properties can continue a line with an unescaped trailing backslash.
+    logical, pending = [], ''
+    for line in properties.splitlines():
+        line = pending + (line.lstrip() if pending else line)
+        trailing = len(line) - len(line.rstrip('\\'))
+        if trailing % 2:
+            pending = line[:-1]
+        else:
+            logical.append(line)
+            pending = ''
+    if pending:
+        logical.append(pending)
+    known_secrets = []
+    for line in logical:
+        match = re.match(r'^\s*rcon[.]password\s*(?:[=:]|\s)\s*(.*)$', line, re.I)
+        if match:
+            value = unescape(match.group(1))
+            if value:
+                known_secrets.append(value)
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    text = re.sub(r'''(?ix)(["']?(?:rcon[.]password|password|passwd|pwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|(?:Bearer\s+)?[^\s,;\r\n]+)''',
+                  lambda match: match.group(1) + '[已隐藏]', text)
+    text = re.sub(r'(?i)(/(?:login|register)\s+)[^\r\n]*', r'\1[已隐藏]', text)
+    for value in sorted(known_secrets, key=len, reverse=True):
+        text = text.replace(value, '[已隐藏]')
+    return text
+
+
+def process_identity(pid):
+    """PID plus Windows creation time avoids confusing a reused PID with a server."""
+    if os.name != 'nt':
+        return None
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def port_busy(port):
+    # Inspect the OS table without briefly occupying a game's listening port.
+    if os.name == 'nt':
+        from ctypes import wintypes
+        class Row(ctypes.Structure):
+            _fields_ = [(name, wintypes.DWORD) for name in
+                        ('state', 'local_addr', 'local_port', 'remote_addr', 'remote_port', 'pid')]
+        class Row6(ctypes.Structure):
+            _fields_ = [('local_addr', wintypes.DWORD * 4), ('local_scope', wintypes.DWORD),
+                        ('local_port', wintypes.DWORD), ('remote_addr', wintypes.DWORD * 4),
+                        ('remote_scope', wintypes.DWORD), ('remote_port', wintypes.DWORD),
+                        ('state', wintypes.DWORD), ('pid', wintypes.DWORD)]
+        library = ctypes.WinDLL('iphlpapi')
+        query = library.GetExtendedTcpTable
+        query.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+                          wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+        for family, row_type in ((socket.AF_INET, Row), (socket.AF_INET6, Row6)):
+            size = wintypes.DWORD()
+            query(None, ctypes.byref(size), False, family, 3, 0)
+            for attempt in range(3):
+                buffer = ctypes.create_string_buffer(size.value)
+                result = query(buffer, ctypes.byref(size), False, family, 3, 0)
+                if result == 122:
+                    continue
+                if result:
+                    raise OSError(result, 'Unable to inspect TCP listeners')
+                count = wintypes.DWORD.from_buffer(buffer).value
+                for index in range(count):
+                    row = row_type.from_buffer(buffer, 4 + index * ctypes.sizeof(row_type))
+                    if socket.ntohs(row.local_port & 0xffff) == port:
+                        return True
+                break
+            else:
+                raise OSError('TCP table changed repeatedly')
+        return False
+    # Test portability; production is Windows and always uses the read-only path.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(('0.0.0.0', port))
+        except OSError:
+            return True
+    return False
+
+
+class Manager:
+    def __init__(self, config, state_path=None):
+        self.config = config
+        self.servers = {s['id']: s for s in config['servers']}
+        self.discovery = ExternalDiscovery(config['servers'])
+        self.lock = threading.RLock()
+        self.state_path = state_path or BASE / 'state.json'
+        try:
+            self.started = json.loads(self.state_path.read_text('utf-8'))
+            if not isinstance(self.started, dict):
+                raise ValueError('Invalid launch state')
+        except FileNotFoundError:
+            self.started = {}
+        self.children = {}
+        for key, server in self.servers.items():
+            self.validate_server(server)
+
+    def validate_server(self, server):
+        key = server['id']
+        root = Path(self.config['server_root']).resolve(strict=True)
+        if not re.fullmatch(r'[a-z0-9-]{1,40}', key):
+            raise ValueError('Invalid server ID')
+        script = Path(server['script']).resolve(strict=True)
+        cwd = Path(server['cwd']).resolve(strict=True)
+        if not script.is_relative_to(root) or not cwd.is_relative_to(root):
+            raise ValueError('Launch paths must be inside the configured server root')
+        if script != Path(server['script']) or cwd != Path(server['cwd']):
+            raise ValueError('Redirected launch paths are not allowed')
+        if script.suffix.lower() != '.bat' or script.parent != cwd:
+            raise ValueError('Only fixed batch files in their own working directory are allowed')
+        if any(ch in str(script) for ch in '\r\n\"%&|<>^!'):
+            raise ValueError('Unsupported shell characters in configured path')
+        if server.get('args', []) not in ([], ['nogui']):
+            raise ValueError('Only the fixed nogui argument is allowed')
+        if not Path(server['java']).is_file():
+            raise ValueError('Configured Java executable is missing: ' + key)
+        port = server['port']
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65515:
+            raise ValueError('Invalid server port')
+        if 'managed' in server and not isinstance(server['managed'], bool):
+            raise ValueError('Invalid managed launch setting')
+
+    def add_server(self, entry, config_path, *, allow_shared_port=False):
+        """Publish one verified server atomically, then update live discovery."""
+        with self.lock:
+            self.validate_server(entry)
+            path = Path(config_path)
+            original = path.read_bytes()
+            current = json.loads(original.decode('utf-8-sig'))
+            if canonical(current['server_root']) != canonical(self.config['server_root']):
+                raise ValueError('Server root changed during import')
+            existing = next((item for item in current['servers'] if item['id'] == entry['id']), None)
+            if existing is not None:
+                if existing != entry:
+                    raise ValueError('Server ID is already registered')
+                self.servers[entry['id']] = entry
+                self.config['servers'] = current['servers']
+                self.discovery = ExternalDiscovery(current['servers'])
+                return entry
+            games = {item['port'] for item in current['servers']}
+            rcons = {port+20 for port in games}
+            if entry['port'] in rcons or entry['port']+20 in games or (not allow_shared_port and entry['port'] in games):
+                raise ValueError('Game or RCON port is already allocated')
+            if any(canonical(item['cwd']) == canonical(entry['cwd']) for item in current['servers']):
+                raise ValueError('Server directory is already registered')
+            current['servers'].append(dict(entry))
+            discovery = ExternalDiscovery(current['servers'])
+            temporary = path.with_name(path.name + '.import.tmp')
+            created = False
+            try:
+                with temporary.open('xb') as output:
+                    created = True
+                    output.write(json.dumps(current, ensure_ascii=False, indent=2).encode('utf-8'))
+                    output.flush()
+                    os.fsync(output.fileno())
+                if path.read_bytes() != original:
+                    raise ValueError('Website configuration changed during import')
+                temporary.replace(path)
+            finally:
+                if created and temporary.exists():
+                    temporary.unlink()
+            self.config['servers'] = current['servers']
+            self.servers[entry['id']] = dict(entry)
+            self.discovery = discovery
+            return entry
+
+    def alive(self, key):
+        record = self.started.get(key)
+        if not record:
+            return False
+        if record.get('pending') or record.get('identity') is None:
+            return True  # Interrupted launch: owner must inspect; never risk a duplicate.
+        if record.get('finished'):
+            return False
+        child = self.children.get(key)
+        wrapper_alive = child.poll() is None if child is not None else process_identity(record['pid']) == record['identity']
+        if not wrapper_alive:
+            return False
+        previously_seen = record.get('game_seen', False)
+        children = descendants(record['pid'])
+        finished = infer_finished(record, True, port_busy(self.servers[key]['port']), children, time.time())
+        if finished:
+            record['finished'] = True
+        if finished or (record.get('game_seen') and not previously_seen):
+            self.save_state()
+        return not finished
+
+    def save_state(self):
+        temporary = self.state_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(self.started), encoding='utf-8')
+        temporary.replace(self.state_path)
+
+    def snapshot(self):
+        with self.lock:
+            return [self.status(s) for s in self.servers.values()]
+
+    def read_logs(self, key):
+        server = self.servers.get(key)
+        if server is None:
+            return 404, {'error': '服务器不存在'}
+        result = {'id': key, 'name': server['name'], 'text': '', 'updated_at': None,
+                  'exists': False, 'truncated': False}
+        try:
+            path = checked_log_path(server['cwd'], Path('logs') / 'latest.log')
+            properties_path = checked_log_path(server['cwd'], Path('server.properties'))
+            properties = ''
+            try:
+                with properties_path.open('rb') as source:
+                    raw = source.read(MAX_LOG_BYTES + 1)
+                if len(raw) > MAX_LOG_BYTES:
+                    return 503, {'error': '无法安全显示日志，请联系主机管理员'}
+                properties = raw.decode('utf-8-sig', errors='replace')
+            except FileNotFoundError:
+                return 503, {'error': '无法安全显示日志，请联系主机管理员'}
+            try:
+                with path.open('rb') as source:
+                    stat = os.fstat(source.fileno())
+                    offset = max(0, stat.st_size - MAX_LOG_BYTES)
+                    source.seek(offset)
+                    raw = source.read(MAX_LOG_BYTES)
+            except FileNotFoundError:
+                return 200, result
+            if offset:
+                # Do not expose the suffix of a credential on a truncated first line.
+                separator = raw.find(b'\n')
+                raw = raw[separator + 1:] if separator >= 0 else b''
+            decoded = raw.decode('utf-8-sig', errors='replace')
+            lines = decoded.splitlines()
+            result.update(exists=True, updated_at=stat.st_mtime,
+                          truncated=bool(offset or len(lines) > MAX_LOG_LINES),
+                          text=format_log_dates(redact_log('\n'.join(lines[-MAX_LOG_LINES:]), properties)))
+            return 200, result
+        except PermissionError:
+            return 403, {'error': '此日志位置不可访问'}
+        except (OSError, ValueError):
+            return 503, {'error': '日志暂时不可用，请稍后刷新'}
+
+    def status(self, server):
+        group = [s for s in self.servers.values() if s['port'] == server['port']]
+        external = self.discovery.scan()
+        detected = [s for s in group if s['id'] in external]
+        active = next((s for s in group if self.alive(s['id'])), None)
+        busy = port_busy(server['port'])
+        state, label = 'stopped', '未启动'
+        if len(detected) > 1:
+            state, label = 'blocked', '同端口有多个服务器进程，请在主机检查'
+        elif detected:
+            if server['id'] in external:
+                game = external[server['id']]['java']
+                state, label = ('running', '端口已监听') if busy and game else ('starting', '服务器正在启动')
+            else:
+                state, label = 'blocked', '同端口服务器正在运行或启动'
+        elif active and active['id'] != server['id']:
+            state, label = 'blocked', '同端口服务器正在运行或启动'
+        elif active:
+            state, label = ('running', '端口已监听') if busy else ('starting', '控制台已打开，等待服务器就绪')
+        elif busy:
+            state, label = 'blocked', '端口已被占用'
+        elif self.discovery.failed:
+            state, label = 'unknown', '暂时无法确认状态，请稍后刷新'
+        record = self.started.get(server['id'], {})
+        if state == 'stopped' and record:
+            remaining = max(0, int(60 - (time.time() - record.get('at', 0))) + 1)
+            if remaining:
+                state, label = 'cooldown', f'未启动，{remaining}秒后可再次启动'
+            else:
+                state, label = 'ended', '未启动'
+        return {'id': server['id'], 'name': server['name'], 'port': server['port'],
+                'state': state, 'label': label, 'can_start': state in ('stopped', 'ended'),
+                'rcon_port': server['port']+20,
+                'can_stop': state=='running' and self.shutdown_target(server['id']) is not None}
+
+    def shutdown_target(self, key, expected=None):
+        """Confirm that game and RCON listeners belong to this exact Java instance."""
+        server=self.servers.get(key)
+        if server is None:
+            return None
+        try:
+            path=checked_log_path(server['cwd'],Path('server.properties'))
+            with path.open('rb') as source:
+                raw=source.read(MAX_LOG_BYTES+1)
+            if len(raw)>MAX_LOG_BYTES:
+                return None
+            text=raw.decode('utf-8-sig')
+            def property_value(name):
+                values=re.findall(r'(?m)^\s*'+re.escape(name)+r'\s*=([^\r\n]*)',text)
+                if len(values)!=1:
+                    raise ValueError('Invalid RCON property')
+                return values[0].strip()
+            if property_value('enable-rcon')!='true':
+                return None
+            game_port=int(property_value('server-port'))
+            rcon_port=int(property_value('rcon.port'))
+            if game_port!=server['port'] or rcon_port!=game_port+20:
+                return None
+            password=property_value('rcon.password')
+            if not password:
+                return None
+            listeners=psutil.net_connections(kind='tcp')
+            games={item.pid for item in listeners if item.status==psutil.CONN_LISTEN and item.laddr.port==game_port}
+            rcons={item.pid for item in listeners if item.status==psutil.CONN_LISTEN and item.laddr.port==rcon_port}
+            if len(games)!=1 or games!=rcons or None in games:
+                return None
+            pid=next(iter(games))
+            process=psutil.Process(pid)
+            with process.oneshot():
+                if process.name().lower() not in {'java.exe','javaw.exe'} or canonical(process.cwd())!=canonical(server['cwd']):
+                    return None
+                identity=[[pid,process.create_time()]]
+            if expected is not None and identity!=expected:
+                return None
+            # Imported AppContainers accept only the dedicated Tailscale
+            # listener rule; keep control traffic on that same permitted route.
+            host = '100.100.100.100' if server.get('managed') is True else '127.0.0.1'
+            return {'host':host,'port':rcon_port,'password':password,'identity':identity}
+        except (OSError,ValueError,UnicodeError,psutil.Error):
+            return None
+
+    def shutdown_alive(self, identity):
+        try:
+            return all(psutil.Process(pid).create_time()==created for pid,created in identity)
+        except psutil.NoSuchProcess:
+            return False
+        except (psutil.AccessDenied,OSError):
+            return None
+
+    def launch(self, key):
+        with self.lock:
+            server = self.servers.get(key)
+            if server is None:
+                return 404, {'error': '服务器不存在'}
+            # A player may click before the page's next three-second refresh.
+            # Always inspect manual launches again inside the launch lock.
+            self.discovery.scan(force=True)
+            current = self.status(server)
+            if not current['can_start']:
+                return 409, {'error': current['label']}
+            # Revalidate the trusted local file immediately before launch.
+            script = Path(server['script']).resolve(strict=True)
+            if script != Path(server['script']) or not script.is_file():
+                return 409, {'error': '启动文件已变化，请联系主机管理员'}
+            env = os.environ.copy()
+            env['JAVA_HOME'] = str(Path(server['java']).parent.parent)
+            env['PATH'] = str(Path(server['java']).parent) + os.pathsep + env.get('PATH', '')
+            env['ATM9_RESTART'] = 'false'
+            env['ATM9_JAVA'] = server['java']
+            env['JAVA8_HOME'] = str(Path(server['java']).parent.parent)
+            env['OLB_NO_PAUSE'] = '1'
+            env.pop('ATM9_INSTALL_ONLY', None)
+            for variable in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH'):
+                env.pop(variable, None)
+            if server.get('managed') is True:
+                supervisor = BASE / 'managed_server.py'
+                if not supervisor.is_file():
+                    return 503, {'error': '隔离开服程序暂不可用，请联系主机管理员'}
+                python = Path(sys.executable).with_name('python.exe')
+                if not python.is_file():
+                    return 503, {'error': '隔离开服程序暂不可用，请联系主机管理员'}
+                command = [str(python), str(supervisor), '--id', key, '--config', str(BASE/'config.json')]
+                creationflags = subprocess.CREATE_NO_WINDOW
+            else:
+                command = '"' + str(Path(os.environ['SystemRoot']) / 'System32' / 'cmd.exe') + '" /d /s /c "call "' + str(script) + '"'
+                if server.get('args'):
+                    command += ' nogui'
+                command += '"'
+                creationflags = subprocess.CREATE_NEW_CONSOLE
+            # The console belongs to the host owner; friends have no console endpoint.
+            self.started[key] = {'pending': True, 'at': time.time()}
+            self.save_state()
+            try:
+                child = subprocess.Popen(command, cwd=server['cwd'], env=env,
+                                         creationflags=creationflags)
+            except Exception:
+                self.started.pop(key, None)
+                self.save_state()
+                raise
+            self.children[key] = child
+            self.started[key] = {'pid': child.pid, 'identity': process_identity(child.pid), 'at': time.time()}
+            self.save_state()
+            LOG.info('start id=%s pid=%s', key, child.pid)
+            return 202, {'message': '服务器正在隔离环境中启动' if server.get('managed') is True else '已打开开服控制台，服务器正在启动'}
+
+
+class Application:
+    def __init__(self, config, manager):
+        self.config, self.manager = config, manager
+        self.sessions = {}
+        self.downloads = DownloadCatalog()
+        self.shutdowns = ShutdownScheduler(manager,manager.state_path.parent/'shutdowns.json')
+        self._imports = None
+        self.action_lock = threading.RLock()
+        self.lock = threading.RLock()
+        self.network = ipaddress.ip_network(config['subnet'])
+        self.hosts = {f"{ip}:{config['port']}" for ip in config['bind_addresses']}
+        self.assets = {'/': ('text/html; charset=utf-8', (BASE / 'index.html').read_bytes()),
+                       '/app.js': ('text/javascript; charset=utf-8', (BASE / 'app.js').read_bytes()),
+                       '/loading.js': ('text/javascript; charset=utf-8', (BASE / 'loading.js').read_bytes()),
+                       '/style.css': ('text/css; charset=utf-8', (BASE / 'style.css').read_bytes()),
+                       '/imports.js': ('text/javascript; charset=utf-8', (BASE / 'imports.js').read_bytes()),
+                       '/imports.css': ('text/css; charset=utf-8', (BASE / 'imports.css').read_bytes())}
+
+    @property
+    def imports(self):
+        with self.lock:
+            if self._imports is None:
+                from pack_imports import ImportService
+                self._imports = ImportService(self.config, self.manager, config_path=BASE/'config.json')
+            return self._imports
+
+    def allowed_client(self, address):
+        ip = ipaddress.ip_address(address)
+        return ip.is_loopback or ip in self.network
+
+    def get_session(self, cookie):
+        from http.cookies import SimpleCookie, CookieError
+        try:
+            cookies = SimpleCookie(cookie or '')
+            token = cookies['__Host-mcstart'].value
+        except (KeyError, ValueError, CookieError):
+            return None
+        with self.lock:
+            now = time.time()
+            self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
+            return self.sessions.get(token)
+
+    def login(self, ip, password):
+        with self.lock:
+            now = time.time()
+            expected = self.config['password_hash']
+            actual = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), bytes.fromhex(self.config['salt']), 600000).hex()
+            if not hmac.compare_digest(expected, actual):
+                return 401, None, None
+            self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
+            if len(self.sessions) >= 100:
+                return 503, None, None
+            token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            self.sessions[token] = {'csrf': csrf, 'expires': now + 8 * 3600}
+            return 200, token, csrf
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = 'MinecraftStart'
+    sys_version = ''
+    protocol_version = 'HTTP/1.0'
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    @property
+    def app(self):
+        return self.server.app
+
+    def log_message(self, fmt, *args):
+        # Only status codes, never paths, bodies, headers, cookies, or passwords.
+        return
+
+    def respond(self, code, payload, content_type='application/json; charset=utf-8', cookie=None):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def guard(self, post=False):
+        if not self.app.allowed_client(self.client_address[0]):
+            self.respond(403, {'error': '仅限本地子网'})
+            return False
+        host = self.headers.get('Host', '')
+        if len(self.headers.get_all('Host', [])) != 1 or host not in self.app.hosts:
+            self.respond(403, {'error': '访问地址不正确'})
+            return False
+        if post and self.headers.get('Origin', '') != 'https://' + host:
+            self.respond(403, {'error': '请求来源不正确'})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.guard():
+            return
+        if self.path in self.app.assets:
+            kind, data = self.app.assets[self.path]
+            return self.respond(200, data, kind)
+        import_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})', self.path)
+        if self.path == '/api/imports' or import_match:
+            if not self.app.get_session(self.headers.get('Cookie')):
+                return self.respond(401, {'error': '请先登录'})
+            try:
+                if import_match:
+                    code, result = self.app.imports.get(import_match.group(1))
+                else:
+                    code, result = 200, {'jobs': self.app.imports.list()}
+            except Exception:
+                return self.respond(500, {'error': '整合包处理暂时失败，请稍后重试。'})
+            return self.respond(code, result)
+        download_match = re.fullmatch(r'/api/downloads/([a-z0-9-]{1,40})', self.path)
+        if download_match:
+            if not self.app.get_session(self.headers.get('Cookie')):
+                return self.respond(401, {'error': '请先登录'})
+            if download_match.group(1) not in self.app.manager.servers:
+                return self.respond(404, {'error': '客户端整合包不存在'})
+            return self.app.downloads.serve(self, download_match.group(1), head_only=self.command == 'HEAD')
+        log_match = re.fullmatch(r'/api/logs/([a-z0-9-]{1,40})', self.path)
+        if self.path == '/api/status' or log_match:
+            session = self.app.get_session(self.headers.get('Cookie'))
+            if not session:
+                return self.respond(401, {'error': '请先登录'})
+            if log_match:
+                code, payload = self.app.manager.read_logs(log_match.group(1))
+                return self.respond(code, payload)
+            clients = {item['id']: item for item in self.app.downloads.public_list()}
+            servers=[]
+            for server in self.app.manager.snapshot():
+                plan=self.app.shutdowns.snapshot(server['id'])
+                server=dict(server,client=clients.get(server['id']),shutdown=plan)
+                if plan and plan['status'] in {'scheduled','stopping'}:
+                    server['can_start']=False
+                    server['can_stop']=False
+                servers.append(server)
+            return self.respond(200, {'csrf': session['csrf'], 'servers': servers})
+        self.respond(404, {'error': '页面不存在'})
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_POST(self):
+        if not self.guard(post=True):
+            return
+        upload_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})/upload', self.path)
+        if upload_match:
+            # Authenticate before consuming even one byte of an archive upload.
+            session = self.app.get_session(self.headers.get('Cookie'))
+            if not session:
+                return self.respond(401, {'error': '请先登录'})
+            if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
+                return self.respond(403, {'error': '请求校验失败，请重新登录'})
+            try:
+                lengths = self.headers.get_all('Content-Length', [])
+                offsets = self.headers.get_all('X-Upload-Offset', [])
+                if (self.headers.get_all('Transfer-Encoding', []) or
+                        self.headers.get('Content-Type', '').split(';')[0] != 'application/octet-stream' or
+                        len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,8}', lengths[0]) or
+                        len(offsets) != 1 or not re.fullmatch(r'[0-9]{1,12}', offsets[0])):
+                    raise ValueError()
+                size, offset = int(lengths[0]), int(offsets[0])
+                if not 1 <= size <= IMPORT_CHUNK_BYTES:
+                    raise ValueError()
+            except ValueError:
+                return self.respond(400, {'error': '上传格式不正确'})
+            try:
+                self.connection.settimeout(30)
+                code, result = self.app.imports.upload(upload_match.group(1), offset, size, self.rfile)
+            except Exception:
+                return self.respond(500, {'error': '整合包上传失败，请重新上传。'})
+            return self.respond(code, result)
+        if self.headers.get('Transfer-Encoding') or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+            return self.respond(400, {'error': '请求格式不正确'})
+        try:
+            if len(self.headers.get_all('Content-Length', [])) != 1:
+                raise ValueError()
+            size = int(self.headers['Content-Length'])
+            if size < 2 or size > 2048:
+                raise ValueError()
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (ValueError, OSError):
+            return self.respond(400, {'error': '请求格式不正确'})
+        if self.path == '/api/login':
+            if set(payload) != {'password'} or not isinstance(payload['password'], str) or len(payload['password']) > 128:
+                return self.respond(400, {'error': '请求格式不正确'})
+            code, token, csrf = self.app.login(self.client_address[0], payload['password'])
+            if code != 200:
+                return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '密码不正确'})
+            return self.respond(200, {'csrf': csrf}, cookie=f'__Host-mcstart={token}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict')
+        session = self.app.get_session(self.headers.get('Cookie'))
+        if not session:
+            return self.respond(401, {'error': '请先登录'})
+        if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
+            return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        import_start = re.fullmatch(r'/api/imports/([a-f0-9]{32})/start', self.path)
+        if self.path == '/api/imports' or import_start:
+            if ((import_start and payload != {}) or
+                    (not import_start and set(payload) != {'filename', 'size', 'kind', 'name', 'accept_eula'})):
+                return self.respond(400, {'error': '请求格式不正确'})
+            try:
+                if import_start:
+                    code, result = self.app.imports.start(import_start.group(1))
+                else:
+                    code, result = self.app.imports.create(payload)
+            except Exception:
+                return self.respond(500, {'error': '整合包处理暂时失败，请稍后重试。'})
+            return self.respond(code, result)
+        if self.path == '/api/start':
+            if set(payload) != {'id'} or not isinstance(payload['id'], str) or not re.fullmatch('[a-z0-9-]{1,40}', payload['id']):
+                return self.respond(400, {'error': '请求格式不正确'})
+            try:
+                with self.app.action_lock:
+                    plan=self.app.shutdowns.snapshot(payload['id'])
+                    if plan and plan['status'] in {'scheduled','stopping'}:
+                        return self.respond(409,{'error':'当前有待完成的关服计划'})
+                    code, result = self.app.manager.launch(payload['id'])
+            except Exception:
+                LOG.exception('Launch failed')
+                return self.respond(500, {'error': '启动失败，请联系主机管理员'})
+            return self.respond(code, result)
+        if self.path in {'/api/shutdown','/api/cancel-shutdown'}:
+            if set(payload)!={'id'} or not isinstance(payload['id'],str) or not re.fullmatch('[a-z0-9-]{1,40}',payload['id']):
+                return self.respond(400,{'error':'请求格式不正确'})
+            with self.app.action_lock:
+                operation=self.app.shutdowns.request if self.path=='/api/shutdown' else self.app.shutdowns.cancel
+                code,result=operation(payload['id'])
+            return self.respond(code,result)
+        if self.path == '/api/logout' and payload == {}:
+            from http.cookies import SimpleCookie
+            cookie = SimpleCookie(self.headers['Cookie'])
+            with self.app.lock:
+                self.app.sessions.pop(cookie['__Host-mcstart'].value, None)
+            return self.respond(200, {}, cookie='__Host-mcstart=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict')
+        self.respond(404, {'error': '操作不存在'})
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, address, app, context):
+        self.app = app
+        self.capacity = threading.BoundedSemaphore(24)
+        super().__init__(address, Handler)
+        # TLS handshake happens in request threads, not in the single accept loop.
+        self.context = context
+
+    def process_request(self, request, address):
+        if not self.app.allowed_client(address[0]) or not self.capacity.acquire(blocking=False):
+            request.close()
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.capacity.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            request.settimeout(10)
+            if self.context:
+                request = self.context.wrap_socket(request, server_side=True)
+            super().process_request_thread(request, address)
+        except (OSError, ssl.SSLError):
+            request.close()
+        finally:
+            self.capacity.release()
+
+
+def main():
+    from logging.handlers import RotatingFileHandler
+    handler = RotatingFileHandler(BASE / 'panel.log', maxBytes=1000000, backupCount=2, encoding='utf-8')
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format='%(asctime)s %(levelname)s %(message)s')
+    config = json.loads((BASE / 'config.json').read_text('utf-8-sig'))
+    manager = Manager(config)
+    # Local owner-supplied directories become fixed registered entries before
+    # the HTTP listener starts. Scanning never launches a game process.
+    try:
+        from startup_inventory import synchronize_inventory
+        synchronize_inventory(manager, BASE/'config.json', BASE/'inventory-report.json')
+    except Exception:
+        LOG.exception('Startup server directory discovery failed; existing entries retained')
+    app = Application(config, manager)
+    scheduler_stop=threading.Event()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(BASE / 'certificate.pem', BASE / 'private-key.pem')
+    servers = []
+    try:
+        for address in config['bind_addresses']:
+            server = Server((address, config['port']), app, context)
+            servers.append(server)
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=app.shutdowns.run,args=(scheduler_stop,),daemon=True).start()
+        LOG.info('Panel ready on configured LAN and loopback addresses')
+        threading.Event().wait()
+    except BaseException:
+        LOG.exception('Panel stopped')
+        raise
+    finally:
+        scheduler_stop.set()
+        for server in servers:
+            server.server_close()
+
+
+if __name__ == '__main__':
+    main()

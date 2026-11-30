@@ -1,0 +1,30 @@
+<section id="import-panel" hidden aria-labelledby="import-heading">
+  <details class="import-box">
+    <summary id="import-heading">导入整合包</summary>
+    <p class="import-intro">上传客户端、服务端压缩包或启动器实例。网站会分析并准备配套服务端，通过检查后提供可导入 CurseForge 的客户端 ZIP 下载；服务端仅在主机部署，不提供下载。</p>
+    <p class="import-help">可识别 CurseForge、Modrinth、Prism、MultiMC、HMCL 和 PCL 等常见包或实例。能否转换取决于版本清单、模组与依赖是否完整，无法转换时会显示原因。</p>
+    <p class="import-help">新导入服务器仅供 Tailscale 访问，启用 Minecraft 正版身份验证。玩家需登录拥有 Minecraft 的正版账号。上传时请保留整合包的版本清单或加载器信息。</p>
+    <form id="import-form">
+      <div class="import-fields">
+        <div><label for="import-file">整合包文件</label><input id="import-file" type="file" accept=".zip,.mrpack,.7z,.rar,.tar,.tar.gz,.tgz" required><p class="import-help">支持 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ 和 TGZ，最大 10 GB。暂不支持加密或分卷压缩包。</p></div>
+        <div><label for="import-kind">整合包类型</label><select id="import-kind"><option value="auto">自动识别</option><option value="server">服务端包</option><option value="client">客户端包，转换为服务端</option></select></div>
+        <div><label for="import-name">项目名称（可选）</label><input id="import-name" type="text" maxlength="80" autocomplete="off" aria-describedby="import-name-help" placeholder="留空由网站自动命名"><p id="import-name-help" class="import-help">文件夹名中的 <code>/ \ : * ?</code> 等字符会替换为下划线（_）。<br><span id="import-name-rule" class="import-name-note">为方便服务器归纳，请按“整合包名 + 版本号 + 所用 Forge/Fabric 版本号”命名；或直接留空，由网站自动命名。</span></p></div>
+      </div>
+      <label class="import-consent"><input id="import-eula" type="checkbox" required><span>我接受该服务端的 <a href="https://www.minecraft.net/eula" target="_blank" rel="noopener noreferrer">Minecraft EULA</a>，并允许网站安装依赖和进行一次隔离开服测试。</span></label>
+      <button id="import-submit" type="submit">上传并检查</button>
+    </form>
+    <p id="import-message" class="import-message" role="status" aria-live="polite"></p>
+    <div id="import-upload" hidden><progress id="import-progress" max="100" value="0" aria-label="整合包上传进度"></progress><p id="import-upload-label" class="import-help"></p></div>
+    <div class="import-jobs-toolbar"><h3>导入任务</h3><button id="import-refresh" type="button" class="secondary">刷新任务</button></div>
+    <p id="import-empty" class="import-help">还没有导入任务。</p>
+    <div id="import-jobs" class="import-jobs"></div>
+    <section id="import-detail" class="import-detail" hidden aria-labelledby="import-detail-title">
+      <h3 id="import-detail-title"></h3>
+      <p id="import-detail-stage" class="import-stage" role="status"></p>
+      <p id="import-detail-analysis" class="import-help"></p>
+      <p id="import-detail-result" class="import-result"></p>
+      <div id="import-detail-downloads" class="import-downloads" hidden><a id="import-client-download" class="client-download" aria-disabled="true">客户端下载暂不可用</a><p id="import-download-info" class="import-help"></p></div>
+      <h4>检查与测试日志</h4><pre id="import-log" tabindex="0" aria-label="只读导入测试日志"></pre>
+    </section>
+  </details>
+</section>
