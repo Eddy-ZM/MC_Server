@@ -1,5 +1,6 @@
 """Maintenance HTTP policy, using temporary real accounts and loopback HTTP."""
 import copy
+from html.parser import HTMLParser
 import json
 import secrets
 import unittest
@@ -9,6 +10,27 @@ import panel
 import test_panel
 import test_user_routes
 import test_gateway_routes
+
+
+class LoginNotice(HTMLParser):
+    def __init__(self):
+        super().__init__();self.attributes=None;self.depth=0;self.field=None
+        self.headings=[];self.paragraphs=[]
+
+    def handle_starttag(self,tag,attrs):
+        if dict(attrs).get('id')=='admin-maintenance-notice':
+            self.attributes=dict(attrs);self.depth=1
+        elif self.depth:self.depth+=1
+        if self.depth and tag in {'h2','p'}:self.field=tag
+
+    def handle_endtag(self,tag):
+        if self.depth:
+            if tag==self.field:self.field=None
+            self.depth-=1
+
+    def handle_data(self,data):
+        if self.depth and self.field=='h2':self.headings.append(data)
+        if self.depth and self.field=='p':self.paragraphs.append(data)
 
 
 class MaintenanceHTTPTests(unittest.TestCase):
@@ -61,14 +83,15 @@ class MaintenanceHTTPTests(unittest.TestCase):
 
     def test_admin_login_rechecks_role_if_changed_during_password_authentication(self):
         player=self.login_user('PlayerOne');self.store.set_role(player['id'],'admin')
+        self.switch(True)
         self.cookie=self.csrf=None
         original=self.app.users.authenticate
         def downgraded(username,password):
             self.store.set_role(player['id'],'user')
             return original(username,password)
         with mock.patch.object(self.app.users,'authenticate',side_effect=downgraded):
-            code,_,headers=self.request('POST','/api/admin/login',{'username':'PlayerOne','password':self.player_password})
-        self.assertEqual(code,403);self.assertNotIn('Set-Cookie',headers)
+            result=self.request('POST','/api/admin/login',{'username':'PlayerOne','password':self.player_password})
+        self.assert_maintenance(result);self.assertNotIn('Set-Cookie',result[2])
 
     def test_private_maintenance_api_requires_admin_login_csrf_and_exact_boolean(self):
         path='/api/admin/maintenance'
@@ -121,17 +144,35 @@ class MaintenanceHTTPTests(unittest.TestCase):
             {'Content-Type':'application/octet-stream','X-Upload-Offset':'0'}))
         service.upload.assert_not_called()
 
-    def test_admin_shell_and_static_assets_remain_available_without_authority(self):
+    def test_admin_url_shows_maintenance_and_explicit_login_entry_shows_visible_notice(self):
         self.switch(True)
-        code,html,headers=self.request('GET','/admin')
-        self.assertEqual(code,200);self.assertTrue(headers['Content-Type'].startswith('text/html'))
-        self.assertIsInstance(html,bytes)
+        self.assert_maintenance(self.request('GET','/admin'),html=True)
+        result=self.request('GET','/admin?login=1')
+        self.assert_maintenance(result,html=True)
+        text=result[1].decode('utf-8');notice=LoginNotice();notice.feed(text)
+        self.assertIn('id="login-form"',text)
+        self.assertIsNotNone(notice.attributes)
+        self.assertNotIn('hidden',notice.attributes)
+        self.assertRegex(''.join(notice.headings),'[\u4e00-\u9fff]')
+        self.assertRegex(''.join(notice.paragraphs),'[A-Za-z]')
+        self.assertNotRegex(''.join(notice.paragraphs),'[\u4e00-\u9fff]')
+        self.assertIn('/admin?login=1',self.request('GET','/admin')[1].decode('utf-8'))
         for path in ('/app.js','/style.css','/loading.js','/notifications.js'):
             self.assertEqual(self.request('GET',path)[0],200)
         self.assert_maintenance(self.request('GET','/api/admin/maintenance'))
         self.assert_maintenance(self.request('GET','/api/users/devices'))
         self.assert_maintenance(self.request('POST','/api/admin/maintenance',{'enabled':False}))
         self.assertIs(self.request('GET','/api/maintenance')[1]['enabled'],True)
+
+    def test_admin_shell_uses_current_authority_and_open_mode_has_normal_login_entry(self):
+        for path in ('/admin','/admin?login=1'):
+            self.assertEqual(self.request('GET',path)[0],200)
+        self.login_user('PlayerOne');self.switch(True)
+        self.assert_maintenance(self.request('GET','/admin'),html=True)
+        self.assert_maintenance(self.request('GET','/admin?login=1'),html=True)
+        self.login_user()
+        for path in ('/admin','/admin?login=1'):
+            self.assertEqual(self.request('GET',path)[0],200)
 
     def test_standard_login_valid_invalid_and_unknown_cannot_create_side_effects(self):
         self.switch(True);before=copy.deepcopy(self.app.sessions)
@@ -168,12 +209,14 @@ class MaintenanceHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET','/api/admin/maintenance')[0],200)
         self.assertEqual(self.request('POST','/api/admin/maintenance',{'enabled':False})[0],200)
 
-    def test_recovery_account_chooser_only_lists_current_admins_and_public_fields(self):
+    def test_recovery_account_chooser_tracks_maintenance_and_keeps_public_fields_minimal(self):
         for enabled in (False,True):
             self.switch(enabled)
             code,data,_=self.request('GET','/api/admin/accounts')
             self.assertEqual(code,200)
-            self.assertEqual([value['username'] for value in data['users']],['Admin'])
+            self.assertIs(data['maintenance_enabled'],enabled)
+            self.assertEqual([value['username'] for value in data['users']],
+                             ['Admin'] if enabled else ['Admin','PlayerOne'])
             self.assertTrue(all(set(value)=={'id','username'} for value in data['users']))
         player=next(value for value in self.store.public_list(admin=True) if value['username']=='PlayerOne')
         self.store.set_role(player['id'],'admin')
@@ -182,34 +225,95 @@ class MaintenanceHTTPTests(unittest.TestCase):
         self.store.set_role(player['id'],'user')
         self.assertEqual([value['username'] for value in self.request('GET','/api/admin/accounts')[1]['users']],['Admin'])
 
-    def test_recovery_session_rejects_standard_users_and_rechecks_role(self):
-        self.assertEqual(self.request('GET','/api/admin/session')[0],401)
+    def test_recovery_session_accepts_players_when_open_and_rechecks_role_when_maintaining(self):
+        code,data,_=self.request('GET','/api/admin/session')
+        self.assertEqual(code,401);self.assertIs(data['maintenance_enabled'],False)
         player=self.login_user('PlayerOne')
-        self.assertEqual(self.request('GET','/api/admin/session')[0],401)
+        code,data,_=self.request('GET','/api/admin/session')
+        self.assertEqual(code,200);self.assertEqual(data['user']['id'],player['id'])
+        self.assertIs(data['maintenance_enabled'],False)
+        self.assertEqual(data['csrf'],self.csrf)
         self.switch(True)
-        self.assertEqual(self.request('GET','/api/admin/session')[0],401)
+        code,data,_=self.request('GET','/api/admin/session')
+        self.assertEqual(code,401);self.assertIs(data['maintenance_enabled'],True)
         self.store.set_role(player['id'],'admin')
         code,data,_=self.request('GET','/api/admin/session')
         self.assertEqual(code,200);self.assertEqual(data['user']['role'],'admin')
+        self.assertIs(data['maintenance_enabled'],True)
         self.assertEqual(data['csrf'],self.csrf)
         self.store.set_role(player['id'],'user')
         self.assertEqual(self.request('GET','/api/admin/session')[0],401)
 
-    def test_recovery_login_is_admin_only_and_standard_cookie_can_logout(self):
+    def test_recovery_login_accepts_players_when_open_and_standard_cookie_can_logout(self):
         path='/api/admin/login'
         payload={'username':'PlayerOne','password':self.player_password}
-        before=copy.deepcopy(self.app.sessions)
-        self.assertEqual(self.request('POST',path,payload)[0],403)
-        self.assertEqual(self.app.sessions,before)
-        self.login_user('PlayerOne');self.switch(True)
-        self.assert_maintenance(self.request('POST',path,payload))
+        code,data,headers=self.request('POST',path,payload)
+        self.assertEqual(code,200);self.assertEqual(data['user']['role'],'user')
+        self.assertIs(data['maintenance_enabled'],False)
+        self.cookie=headers['Set-Cookie'].split(';')[0];self.csrf=data['csrf']
+        self.assertEqual(self.request('GET','/api/admin/session')[0],200)
+        code,data,_=self.request('POST',path,dict(payload,password='invalid-password'))
+        self.assertEqual(code,401);self.assertIs(data['maintenance_enabled'],False)
+        self.assertEqual(self.request('POST','/api/admin/maintenance',{'enabled':True})[0],403)
+        self.switch(True)
+        denied=self.request('POST',path,payload)
+        self.assert_maintenance(denied);self.assertIs(denied[1]['maintenance_enabled'],True)
+        code,data,_=self.request('POST',path,{'username':'Admin','password':'invalid-password'})
+        self.assertEqual(code,401);self.assertIs(data['maintenance_enabled'],True)
         self.assertEqual(self.request('POST','/api/logout',{})[0],200)
         self.cookie=self.csrf=None
         code,data,headers=self.request('POST',path,{'username':'Admin','password':self.admin_password})
         self.assertEqual(code,200);self.assertEqual(data['user']['role'],'admin')
+        self.assertIs(data['maintenance_enabled'],True)
         self.cookie=headers['Set-Cookie'].split(';')[0];self.csrf=data['csrf']
         self.assertEqual(self.request('GET','/api/admin/session')[0],200)
         self.assertEqual(self.request('POST','/api/admin/maintenance',{'enabled':False})[0],200)
+
+    def test_admin_demotion_during_login_is_rechecked_before_session_or_device_creation(self):
+        player=self.login_user('PlayerOne');self.store.set_role(player['id'],'admin')
+        self.switch(True);self.cookie=self.csrf=None
+        original=self.app.users.authenticate
+        def demote_during_authentication(username,password):
+            value=original(username,password)
+            self.store.set_role(player['id'],'user')
+            return value
+        before=copy.deepcopy(self.app.sessions);devices=mock.Mock();resolver=mock.Mock()
+        with mock.patch.object(self.app.users,'authenticate',side_effect=demote_during_authentication),mock.patch.object(self.app,'devices',devices),mock.patch.object(self.app,'device_resolver',resolver),mock.patch.object(self.app.remembered,'save') as remember:
+            self.assert_maintenance(self.request('POST','/api/admin/login',
+                {'username':'PlayerOne','password':self.player_password,'remember':True}))
+            devices.bind.assert_not_called();resolver.resolve.assert_not_called();remember.assert_not_called()
+        self.assertEqual(self.app.sessions,before)
+
+    def test_existing_admin_page_tracks_on_off_transitions_without_reloading_shell(self):
+        # Load the shell once, then exercise only its API requests across both
+        # transitions, as an already-open browser page does.
+        self.assertEqual(self.request('GET','/admin')[0],200)
+        self.switch(True)
+        self.assertEqual([value['username'] for value in self.request('GET','/api/admin/accounts')[1]['users']],['Admin'])
+        self.assertEqual(self.request('GET','/api/admin/session')[0],401)
+        self.switch(False)
+        self.assertEqual([value['username'] for value in self.request('GET','/api/admin/accounts')[1]['users']],['Admin','PlayerOne'])
+        payload={'username':'PlayerOne','password':self.player_password}
+        code,data,headers=self.request('POST','/api/admin/login',payload)
+        self.assertEqual(code,200);self.assertEqual(data['user']['username'],'PlayerOne')
+        self.cookie=headers['Set-Cookie'].split(';')[0];self.csrf=data['csrf']
+        cookie,csrf=self.cookie,self.csrf
+        restored=self.request('GET','/api/admin/session')
+        self.assertEqual(restored[0],200);self.assertEqual(restored[1]['csrf'],csrf)
+        self.assertEqual(self.request('GET','/api/status')[0],200)
+        for endpoint in ('/api/admin/maintenance','/api/admin/import-policy'):
+            self.assertEqual(self.request('GET',endpoint)[0],403)
+            self.assertEqual(self.request('POST',endpoint,{'enabled':False})[0],403)
+        self.switch(True)
+        before=copy.deepcopy(self.app.sessions)
+        self.assertEqual([value['username'] for value in self.request('GET','/api/admin/accounts')[1]['users']],['Admin'])
+        self.assertEqual(self.request('GET','/api/admin/session')[0],401)
+        self.assert_maintenance(self.request('POST','/api/admin/login',payload))
+        self.assertEqual(self.app.sessions,before)
+        self.switch(False)
+        self.assertEqual(self.cookie,cookie)
+        restored=self.request('GET','/api/admin/session')
+        self.assertEqual(restored[0],200);self.assertEqual(restored[1]['csrf'],csrf)
 
     def test_maintenance_choice_survives_application_restart(self):
         self.switch(True)
@@ -242,6 +346,7 @@ class MaintenanceHTTPTests(unittest.TestCase):
         with mock.patch.object(self.httpd,'finish_request',side_effect=remote):
             self.assertEqual(self.request('GET','/api/maintenance')[0],403)
             self.assertEqual(self.request('GET','/admin')[0],403)
+            self.assertEqual(self.request('GET','/admin?login=1')[0],403)
 
 
 if __name__=='__main__':unittest.main()

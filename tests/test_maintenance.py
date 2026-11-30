@@ -144,7 +144,7 @@ class MaintenanceTests(unittest.TestCase):
         page = maintenance.maintenance_page()
         self.assertIsInstance(page, bytes)
         text = page.decode('utf-8')
-        for value in ('503 Service Unavailable', maintenance.MESSAGE, 'href="/"', 'href="/admin"', 'width=device-width', '<style>'):
+        for value in ('503 Service Unavailable', maintenance.MESSAGE, 'href="/"', 'href="/admin?login=1"', 'width=device-width', '<style>'):
             self.assertIn(value, text)
         self.assertNotIn('<script', text)
         self.assertNotIn('https://', text)

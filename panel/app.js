@@ -1,6 +1,7 @@
 'use strict';
 let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
 let maintenanceActive = false;
+let adminEntryMaintenanceEnabled = Boolean(document.body && document.body.dataset && document.body.dataset.maintenanceEntry === 'true');
 let shutdownBusy = false;
 let serverDeleteBusy = false, deletingServerId = null;
 function worldBusy() { return Boolean(window.WorldPanel && window.WorldPanel.isBusy()); }
@@ -83,6 +84,25 @@ function maintenanceFailure() {
   error.status = 503; error.code = 'maintenance'; return error;
 }
 
+function updateAdminMaintenanceNotice() {
+  const notice = $('admin-maintenance-notice');
+  if (!notice) return;
+  const show = Boolean(window.location && window.location.pathname === '/admin' && adminEntryMaintenanceEnabled &&
+    !(authenticated && currentUser && currentUser.role === 'admin'));
+  notice.hidden = !show;
+  if (document.body && typeof document.body.setAttribute === 'function') {
+    if (show) document.body.setAttribute('data-maintenance-entry', 'true');
+    else document.body.removeAttribute('data-maintenance-entry');
+  }
+}
+
+function observeAdminMaintenance(path, data, version) {
+  if (version !== authVersion || !window.location || window.location.pathname !== '/admin' || !data) return;
+  if (typeof data.maintenance_enabled === 'boolean') adminEntryMaintenanceEnabled = data.maintenance_enabled;
+  else if (path === '/api/admin/maintenance' && data.is_admin === true && typeof data.enabled === 'boolean') adminEntryMaintenanceEnabled = data.enabled;
+  updateAdminMaintenanceNotice();
+}
+
 function handleMaintenance(error) {
   if (error.code !== 'maintenance') return;
   if (maintenanceActive) return;
@@ -100,12 +120,14 @@ async function request(path, body, timeoutMs = 10000) {
     else if (path === '/api/users' && !authenticated) path = '/api/admin/accounts';
   }
   const controller = new AbortController();
+  const requestVersion = authVersion;
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const options = {cache: 'no-store', credentials: 'same-origin', signal: controller.signal};
   if (body !== undefined) Object.assign(options, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf}, body: JSON.stringify(body)});
   try {
     const response = await fetch(path, options);
     const data = await response.json();
+    observeAdminMaintenance(path, data, requestVersion);
     if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; error.code = data.code; handleMaintenance(error); throw error; }
     return data;
   } catch (error) {
@@ -160,6 +182,7 @@ function loggedIn(active, user, canImport) {
   if (window.WorldPanel) window.WorldPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   if (window.GatewayPanel) window.GatewayPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   if (window.AdminPanel) window.AdminPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
+  updateAdminMaintenanceNotice();
   updateButtons();
 }
 
@@ -776,4 +799,5 @@ if (window.AdminPanel) window.AdminPanel.configure({
   onUnauthorized:() => loggedIn(false),
   refreshSession:() => refreshStatus(true)
 });
+updateAdminMaintenanceNotice();
 void restoreSession(false);

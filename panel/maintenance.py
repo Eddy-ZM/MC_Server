@@ -113,6 +113,6 @@ footer{text-align:center;font-size:12px;padding:16px 12px;border-top:1px solid #
 </style></head><body><main><section class="notice" aria-labelledby="title">
 <div class="code">HTTP 503 Service Unavailable</div><h1 id="title">网站正在维护</h1>
 <p>''' + MESSAGE + '''</p><nav class="actions" aria-label="维护页面操作">
-<a class="primary" href="/">重试</a><a href="/admin">管理员入口</a>
+<a class="primary" href="/">重试</a><a href="/admin?login=1">管理员入口</a>
 </nav></section></main><footer>© 2026 Minecraft Server Manage System</footer></body></html>
 ''').encode('utf-8')
