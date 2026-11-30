@@ -213,7 +213,9 @@ class HTTPTests(Fixture):
         if self.csrf:
             fields['X-CSRF-Token'] = self.csrf
         fields.update(headers or {})
-        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        # CI workers share CPU; real PBKDF2 fixtures must not rely on a five-
+        # second scheduling deadline. Production request limits are unchanged.
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=20)
         try:
             connection.request(method, path, body=body, headers=fields)
             response = connection.getresponse()

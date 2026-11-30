@@ -27,7 +27,7 @@ $secure=Read-Host 'Create Admin password' -AsSecureString
 $pointer=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try {
     $password=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-    if($password.Length -lt 12){throw 'Use at least 12 characters'}
+    if(-not [regex]::IsMatch($password,'\A[\x21-\x7e]{8,128}\z')){throw 'Use 8-128 English letters, digits or ASCII symbols, without spaces'}
     $salt=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     $hash=[Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2([Text.Encoding]::UTF8.GetBytes($password),$salt,600000,[Security.Cryptography.HashAlgorithmName]::SHA256,32)
     $saltHex=[Convert]::ToHexString($salt).ToLowerInvariant()

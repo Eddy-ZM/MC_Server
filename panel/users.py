@@ -31,10 +31,8 @@ def _name(value, label='账号名'):
 def _password(value):
     if not isinstance(value, str) or not 8<=len(value)<=128:
         raise ValueError('密码长度须为 8 至 128 个字符')
-    try:
-        value.encode('utf-8')
-    except UnicodeError as exc:
-        raise ValueError('密码包含不支持的字符') from exc
+    if not re.fullmatch(r'[\x21-\x7e]{8,128}',value):
+        raise ValueError('密码只能包含英文字母、数字和英文符号，且不能包含空格')
     return value
 
 
@@ -255,8 +253,12 @@ class UserStore:
             raise ValueError('账号不存在')
         new_password = _password(new_password)
         try:
-            current_password = _password(current_password)
-        except ValueError as exc:
+            # Existing credentials can still be verified to migrate them to the
+            # new ASCII-only policy without locking their owner out.
+            if not isinstance(current_password,str) or not 8<=len(current_password)<=128:
+                raise ValueError()
+            current_password.encode('utf-8')
+        except (ValueError,UnicodeError) as exc:
             raise ValueError('当前密码不正确') from exc
         with self.lock:
             records = self._read()

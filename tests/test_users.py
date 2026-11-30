@@ -100,7 +100,7 @@ class UserStoreTests(unittest.TestCase):
         for name in ('ab','A'*17,'bad-name','含中文','a b','a/b',None):
             with self.subTest(name=name),self.assertRaises(ValueError):
                 self.store.create(name,self.password)
-        for password in ('a'*7,'a'*129,None):
+        for password in ('a'*7,'a'*129,None,'中文密码123456','Password 123','Password\t123','Password\n123','Pässword123','Password😀123'):
             with self.subTest(password_length=len(password) if password else None),self.assertRaises(ValueError):
                 self.store.create('ValidName',password)
         with self.assertRaisesRegex(ValueError,'Minecraft'):
@@ -394,6 +394,17 @@ class UserStoreTests(unittest.TestCase):
             tag = self.store.credential_tag(account['id'])
             self.store.change_password(account['id'],self.password,self.other_password)
             self.assertNotEqual(self.store.credential_tag(account['id']),tag)
+
+    def test_historical_unicode_current_password_can_be_replaced_with_ascii(self):
+        account=self.store.create('LegacyPlayer',self.password)
+        payload=json.loads(self.path.read_text('utf-8'))
+        record=payload['users'][0];legacy='旧密码示例123456'
+        record['password_hash']=hashlib.pbkdf2_hmac('sha256',legacy.encode('utf-8'),bytes.fromhex(record['salt']),600000).hex()
+        self.path.write_text(json.dumps(payload),encoding='utf-8')
+        self.assertEqual(self.store.authenticate('LegacyPlayer',legacy),account)
+        self.assertEqual(self.store.change_password(account['id'],legacy,self.other_password),account)
+        self.assertIsNone(self.store.authenticate('LegacyPlayer',legacy))
+        self.assertEqual(self.store.authenticate('LegacyPlayer',self.other_password),account)
 
 
 if __name__=='__main__':

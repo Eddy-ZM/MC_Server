@@ -155,12 +155,19 @@ function openPasswordDialog() {
   if (typeof $('current-password').focus === 'function') $('current-password').focus();
 }
 
+function validNewPassword(value) {
+  const match = /^[\x21-\x7e]{8,128}$/.exec(value);
+  // JavaScript's $ also matches before a final newline; require the full value.
+  return Boolean(match && match[0] === value);
+}
+
 async function changeOwnPassword(event) {
   event.preventDefault();
   if (passwordBusy || !authenticated || !currentUser || !$('password-dialog').open) return;
   const current = $('current-password').value, next = $('new-password').value, confirm = $('confirm-password').value;
   if (!current || Array.from(current).length > 128) { $('password-message').textContent = '请填写当前密码，最多 128 个字符。'; return; }
   if (Array.from(next).length < 8 || Array.from(next).length > 128) { $('password-message').textContent = '新密码需为 8–128 个字符。'; return; }
+  if (!validNewPassword(next)) { $('password-message').textContent = '新密码只能包含英文字母、数字和英文符号，且不能包含空格。'; return; }
   if (next !== confirm) { $('password-message').textContent = '两次输入的新密码不一致。'; return; }
   const version = authVersion, dialogVersion = passwordDialogVersion, userId = currentUser.id;
   passwordBusy = true; $('password-submit').disabled = true; $('change-password').disabled = true;
@@ -646,6 +653,7 @@ $('new-user-form').onsubmit = async event => {
   if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
   const username = $('new-username').value.trim(), password = $('new-user-password').value, minecraft_name = $('new-minecraft-name').value.trim();
   if (!username || !password || !minecraft_name) { $('user-admin-message').textContent = '请填写用户名、密码和 Minecraft 玩家名。'; return; }
+  if (!validNewPassword(password)) { $('user-admin-message').textContent = '新密码只能包含英文字母、数字和英文符号，且不能包含空格，长度需为 8–128 位。'; return; }
   userActionBusy = true; const version = authVersion, button = event.currentTarget.querySelector('button'); button.disabled = true;
   try {
     await request('/api/users', {username, password, minecraft_name});

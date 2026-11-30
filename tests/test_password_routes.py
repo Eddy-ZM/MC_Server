@@ -79,13 +79,15 @@ class PasswordHTTPTests(test_device_routes.DeviceHTTPTests):
         self.app.remembered.save(token,record);self.restart_app()
         self.assertEqual(self.request('GET','/api/session')[0],401)
 
-    def test_full_length_unicode_passwords_can_be_changed_twice(self):
+    def test_non_ascii_and_whitespace_new_passwords_are_rejected_without_changing_old(self):
         self.login_remembered()
-        first='密'*128;second='码'*128
-        self.assertEqual(self.change(new_password=first,confirm_password=first)[0],200)
-        self.login_remembered(password=first)
-        self.assertEqual(self.change(current_password=first,new_password=second,confirm_password=second)[0],200)
-        self.login_remembered(password=second)
+        for password in ('密'*128,'Password 123','Password\t123','Pässword123','Password😀123'):
+            with self.subTest(password_kind=type(password).__name__):
+                self.assertEqual(self.change(new_password=password,confirm_password=password)[0],400)
+        self.assertIsNotNone(self.app.users.authenticate('PlayerOne',self.password))
+        password='New_Password@123!'
+        self.assertEqual(self.change(new_password=password,confirm_password=password)[0],200)
+        self.login_remembered(password=password)
 
 
 for name in vars(test_device_routes.DeviceHTTPTests):

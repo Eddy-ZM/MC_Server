@@ -236,10 +236,11 @@ class ImportTests(unittest.TestCase):
         self.manager.servers['old'] = {'cwd':str(old), 'port':25565}
         key = self.create()
         self.service.jobs[key]['analysis'] = {'name':'Pack', 'minecraft':'1.20.1', 'root_relative':'private/root', 'references':[{'token':'private-token'}]}
-        self.service._note(key, 'password=abc token:xyz api_key=hidden D:\\Private\\secret.txt fixture-fleet-password')
+        # Distinct canaries cannot accidentally match a random hexadecimal job ID.
+        self.service._note(key, 'password=fixture-sensitive-password-value token:fixture-sensitive-token-value api_key=fixture-sensitive-key-value D:\\Private\\secret.txt fixture-fleet-password')
         public = self.service.get(key)[1]['job']
         serialized = json.dumps(public, ensure_ascii=False)
-        for private in ('abc', 'xyz', 'hidden', 'D:\\Private', 'fixture-fleet-password', 'private/root', 'private-token'):
+        for private in ('fixture-sensitive-password-value', 'fixture-sensitive-token-value', 'fixture-sensitive-key-value', 'D:\\Private', 'fixture-fleet-password', 'private/root', 'private-token'):
             self.assertNotIn(private, serialized)
         self.assertIn('[已隐藏]', public['log_tail'])
         self.assertIn('[本机路径]', public['log_tail'])

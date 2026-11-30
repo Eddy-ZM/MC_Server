@@ -182,11 +182,37 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
       fillPasswordForm(env,...values);await submitPassword(env);assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0);
       assert.ok(env.$('password-message').textContent.length>0);
     }
-    assert.ok(html.includes('新密码需为 8–128 个字符'));
+    assert.ok(html.includes('新密码需为 8–128 位英文字母、数字或英文符号，不含空格。修改后请重新登录。'));
     for(const size of [8,128]){
       const boundary=makeEnvironment();await settle();boundary.$('change-password').onclick();fillPasswordForm(boundary,'c','x'.repeat(size));await submitPassword(boundary);
       assert.equal(boundary.calls.filter(call=>call.url==='/api/account/password').length,1);
     }
+  });
+  await test('new passwords reject Chinese non-ASCII whitespace and controls while allowing English symbols',async()=>{
+    const env=makeEnvironment();await settle();env.$('change-password').onclick();
+    for(const candidate of ['新密码abc123','abcdefg中','abcdefgé','abcdefg😀',' abcdefgh','abcdefgh ','abcd efgh','abcd\nefgh','abcdefgh\n','abcdefgh\r\n','abcdefgh\u2028','abcd\tefgh','abcd\u007fefgh']){
+      fillPasswordForm(env,'旧密码保持兼容',candidate);await submitPassword(env);
+      assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0,candidate);
+      assert.equal(env.$('password-message').textContent,'新密码只能包含英文字母、数字和英文符号，且不能包含空格。');
+    }
+    const punctuation='Ab12@/_!~#$%&*()+-={}[]:;,.?<>"\'\\`|';
+    fillPasswordForm(env,'旧密码保持兼容',punctuation);await submitPassword(env);
+    const request=env.calls.find(call=>call.url==='/api/account/password');assert.ok(request);
+    assert.equal(JSON.parse(request.options.body).new_password,punctuation);assert.equal(JSON.parse(request.options.body).current_password,'旧密码保持兼容');
+    assert.match(html,/<input id="new-password"[^>]*pattern="\[!-~\]\{8,128\}"/);
+  });
+  await test('creating user rejects Chinese and whitespace passwords before POST and accepts existing English punctuation',async()=>{
+    const env=await adminEnvironment();env.$('new-username').value='New User';env.$('new-minecraft-name').value='NewMC';
+    for(const candidate of ['中文密码abcd1234','Abcd1234é','Abcd 1234','Abcd1234 ','Abcd\n1234','Abcd1234\n','Abcd1234\r\n','Abcd1234\u2029','short','x'.repeat(129)]){
+      env.$('new-user-password').value=candidate;
+      await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
+      assert.equal(env.calls.filter(call=>call.url==='/api/users'&&call.options.method==='POST').length,0,candidate);
+      assert.ok(env.$('user-admin-message').textContent.includes('英文字母、数字和英文符号'));
+    }
+    env.$('new-user-password').value='Fixture@/_123';env.routes.set('/api/users',options=>options.method?response({id:'new'},201):response({users:env.users}));
+    await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
+    const request=env.calls.find(call=>call.url==='/api/users'&&call.options.method==='POST');assert.ok(request);assert.equal(JSON.parse(request.options.body).password,'Fixture@/_123');
+    assert.match(html,/<input id="new-user-password"[^>]*pattern="\[!-~\]\{8,128\}"/);
   });
   await test('password submission prevents duplicates and server errors remain safe with manual retry only',async()=>{
     const env=makeEnvironment();await settle();env.$('change-password').onclick();fillPasswordForm(env);
