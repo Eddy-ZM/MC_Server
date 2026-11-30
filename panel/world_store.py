@@ -1,7 +1,7 @@
 """Bounded local world inventory and reversible server.properties selection.
 
-Callers must confirm the game has completely stopped before create/switch/recover.
-No method launches Java, stops a process, or removes an existing world.
+Callers must confirm the game has stopped before create/switch/delete/recover.
+Rename changes only the website label. Existing world data is never discarded.
 """
 import base64
 import codecs
@@ -16,6 +16,7 @@ import shutil
 import stat
 import threading
 import uuid
+from datetime import datetime, timezone
 
 from pack_analysis import ExtractionLimits, PackError, _archive_path, safe_extract
 from player_identity import LOGIN
@@ -27,6 +28,9 @@ MAX_SCAN = 20000
 MAX_PLAYERS = 256
 MAX_TEMPLATE_ENTRIES = 100000
 MAX_TEMPLATE_BYTES = 8 * 1024**3
+MAX_BACKUP_ENTRIES = 500000
+MAX_BACKUP_BYTES = 4 * 1024**4
+WORLD_BACKUP_ROOT = Path(r'D:\MinecraftServer_Backup\worlds')
 META_NAME = '.panel-worlds.json'
 JOURNAL_NAME = '.panel-world-pending.json'
 _LOCKS = {}
@@ -455,10 +459,211 @@ class WorldStore:
                     not re.fullmatch('[a-f0-9]{32}',str(record.get('operation_id',''))) or
                     not all(isinstance(record.get(key),dict) and set(record[key])=={'old','new'} for key in ('properties','metadata'))):
                 raise WorldError('存档恢复记录无效')
-            try:self._rollback(record)
+            if record.get('action') not in (None,'delete'):
+                raise WorldError('存档恢复操作类型无效')
+            try:
+                if record.get('action')=='delete':self._rollback_delete(record)
+                else:self._rollback(record)
             except (OSError,ValueError) as error:raise WorldError('存档恢复未完成，原文件和备份已保留，请联系管理员') from error
             _write(self.journal,None,raw)
             return True
+
+    def _selected(self,data,world_id):
+        if not isinstance(world_id,str) or not re.fullmatch('[1-9][0-9]{0,6}',world_id):
+            raise WorldError('存档编号无效')
+        record=next((item for item in data['worlds'] if str(item['number'])==world_id),None)
+        if record is None:raise WorldError('指定存档不存在')
+        return record
+
+    def rename(self,world_id,name):
+        """Change the website label only; safe while the game is running."""
+        with self.lock:
+            display=_name(name,'')
+            if not display:raise WorldError('存档名称不能为空')
+            data,old=self._load();current=_properties(_read(self.properties))
+            self._discover(data,current)
+            selected=self._selected(data,world_id)
+            selected['name']=display
+            new=_json(data)
+            if new!=old:_write(self.meta,new,old)
+            return self._public(data,current)
+
+    def _delete_source(self,data,selected,current,peers=()):
+        source=self._path(selected['folder'])
+        if selected['folder'].casefold()==current.casefold():
+            raise WorldError('请先切换到其他存档，再删除当前存档')
+        _plain(source,existing=True,directory=True)
+        protected=[self.properties,self.meta,self.journal,self._path(current)]
+        script=self.entry.get('script')
+        if script:protected.append(_plain(Path(script)))
+        for item in data['worlds']:
+            if item is not selected:protected.append(self._path(item['folder']))
+        for name in ('map-template','world-template','world-templates','mods','config','libraries','plugins','logs'):
+            protected.append(self.root/name)
+        for peer in peers:
+            if not isinstance(peer,dict):raise WorldError('服务器登记列表无效')
+            if peer.get('id')==self.entry.get('id'):continue
+            for name in ('cwd','script'):
+                if not isinstance(peer.get(name),str):raise WorldError('其他服务器登记路径无效')
+                path=_plain(Path(peer[name]))
+                if source.is_relative_to(path) or path.is_relative_to(source):
+                    raise WorldError('此存档目录与其他服务器重叠，不能删除')
+        for path in protected:
+            # Neither a container of another world nor a child of one can be
+            # removed as an independent save. This also protects map templates.
+            if source.is_relative_to(path) or path.is_relative_to(source):
+                raise WorldError('此目录包含其他存档、模板或服务器文件，不能作为独立存档删除')
+        return source
+
+    def _world_tree(self,source):
+        source=_plain(source,existing=True,directory=True)
+        entries=total=0;device=source.stat().st_dev
+        for folder,dirs,files in os.walk(source,followlinks=False):
+            _plain(folder,existing=True,directory=True)
+            for name in dirs+files:
+                item=_plain(Path(folder)/name,existing=True)
+                info=item.stat()
+                if info.st_dev!=device:raise WorldError('存档中包含其他磁盘位置，不能归档')
+                if name in {META_NAME,JOURNAL_NAME,'server.properties'}:
+                    raise WorldError('存档目录中包含服务器管理文件，不能删除')
+                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    raise WorldError('存档中存在非普通文件，不能归档')
+                entries+=1
+                if stat.S_ISREG(info.st_mode):total+=info.st_size
+                if entries>MAX_BACKUP_ENTRIES or total>MAX_BACKUP_BYTES:
+                    raise WorldError('存档内容超过归档检查上限')
+        return {'entries':entries,'bytes':total}
+
+    def _world_identity(self,path,expected):
+        _plain(path,existing=True,directory=True)
+        info=path.stat()
+        if (info.st_dev,info.st_ino)!=tuple(expected):
+            raise WorldError('存档目录已被其他程序替换，未完成删除')
+
+    def _backup_root(self,path,server_root):
+        path=_plain(Path(path));server_root=_plain(Path(server_root),existing=True,directory=True)
+        if not self.root.is_relative_to(server_root):
+            raise WorldError('存档不属于指定服务器根目录')
+        if path.is_relative_to(server_root) or server_root.is_relative_to(path):
+            raise WorldError('存档备份必须放在服务器根目录之外')
+        return path
+
+    def _delete_backup(self,record):
+        if (not isinstance(record.get('folder'),str) or
+                not isinstance(record.get('backup_root'),str) or not isinstance(record.get('server_root'),str) or
+                not isinstance(record.get('backup_name'),str) or
+                not re.fullmatch('[a-z0-9-]{1,40}_world-[1-9][0-9]{0,6}_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}',record['backup_name']) or
+                not isinstance(record.get('source_identity'),list) or len(record['source_identity'])!=2 or
+                any(type(item) is not int or item<0 for item in record['source_identity'])):
+            raise WorldError('存档删除恢复信息无效')
+        root=self._backup_root(record['backup_root'],record['server_root'])
+        path=_plain(root/record['backup_name'],existing=True,directory=True)
+        manifest_raw=_read(path/'backup.json')
+        try:manifest=json.loads(manifest_raw.decode('utf-8'))
+        except (ValueError,UnicodeError,AttributeError) as error:
+            raise WorldError('存档备份恢复信息损坏') from error
+        source=self._path(record['folder'])
+        if (not isinstance(manifest,dict) or manifest.get('schema')!=1 or manifest.get('kind')!='world' or
+                not isinstance(manifest.get('server'),dict) or not isinstance(manifest.get('world'),dict) or
+                manifest.get('operation_id')!=record['operation_id'] or manifest.get('source')!=str(source) or
+                manifest.get('server',{}).get('id')!=self.entry.get('id') or
+                manifest.get('server',{}).get('cwd')!=str(self.root) or
+                manifest.get('world',{}).get('folder')!=record['folder'] or
+                manifest.get('source_identity')!=record['source_identity'] or
+                not record['backup_name'].startswith(self.entry['id']+'_world-'+str(manifest['world'].get('number'))+'_') or
+                not record['backup_name'].endswith('_'+record['operation_id'][:12]) or
+                manifest.get('status') not in {'prepared','archived','complete','rolled_back'}):
+            raise WorldError('存档备份与恢复记录不匹配')
+        return path,manifest,manifest_raw
+
+    def _rollback_delete(self,record):
+        path,manifest,manifest_raw=self._delete_backup(record)
+        source=self._path(record['folder']);saved=_plain(path/'world')
+        expected=tuple(record['source_identity'])
+        for target,field in ((self.properties,'properties'),(self.meta,'metadata')):
+            old=None if record[field]['old'] is None else base64.b64decode(record[field]['old'],validate=True)
+            new=base64.b64decode(record[field]['new'],validate=True)
+            if _read(target) not in (old,new):
+                raise WorldError('存档恢复与主机手动修改冲突，请联系管理员')
+        if source.exists() and saved.exists():raise WorldError('原存档位置已被占用，备份已保留')
+        candidate=saved if saved.exists() else source
+        _plain(candidate,existing=True,directory=True)
+        info=candidate.stat()
+        if (info.st_dev,info.st_ino)!=expected:
+            raise WorldError('存档目录已发生变化，未覆盖现有文件')
+        self._world_tree(candidate)
+        if saved.exists():saved.rename(source)
+        for target,field in ((self.properties,'properties'),(self.meta,'metadata')):
+            old=None if record[field]['old'] is None else base64.b64decode(record[field]['old'],validate=True)
+            current=_read(target)
+            if current!=old:_write(target,old,current)
+        manifest['status']='rolled_back'
+        _write(path/'backup.json',_json(manifest),manifest_raw)
+
+    def delete(self,world_id,*,backup_root=WORLD_BACKUP_ROOT,guard=None,actor_id=None,server_root=None,peers=()):
+        """Archive an independent stopped world, then withdraw its fixed ID."""
+        with self.lock:
+            data,old_meta=self._load();old_properties=_read(self.properties)
+            current=_properties(old_properties);self._discover(data,current)
+            selected=self._selected(data,world_id)
+            source=self._delete_source(data,selected,current,peers)
+            info=source.stat();identity=[info.st_dev,info.st_ino]
+            if server_root is None:server_root=Path(r'D:\MinecraftServer')
+            backup_root=self._backup_root(backup_root,server_root)
+            summary=self._world_tree(source)
+            if guard is not None and not guard():raise WorldError('服务器已启动，不能删除存档')
+            self._world_identity(source,identity)
+            backup_root.mkdir(parents=True,exist_ok=True);_plain(backup_root,existing=True,directory=True)
+            if source.stat().st_dev!=backup_root.stat().st_dev:
+                raise WorldError('存档与备份必须位于同一磁盘卷')
+            if shutil.disk_usage(backup_root).free<16*1024**2:
+                raise WorldError('备份磁盘空间不足，未删除存档')
+            key=self.entry.get('id')
+            if not isinstance(key,str) or not re.fullmatch('[a-z0-9-]{1,40}',key):
+                raise WorldError('服务器登记编号无效')
+            operation=secrets.token_hex(16)
+            name=key+'_world-'+str(selected['number'])+'_'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')+'_'+operation[:12]
+            path=_plain(backup_root/name);path.mkdir();saved=path/'world'
+            updated=dict(data,worlds=[item for item in data['worlds'] if item is not selected])
+            new_meta=_json(updated)
+            manifest={'schema':1,'kind':'world','operation_id':operation,'created_at':datetime.now(timezone.utc).isoformat(),
+                      'source':str(source),'server':self.entry,'world':selected,'worlds_metadata':data,
+                      'source_identity':identity,
+                      'deleted_by':actor_id,'tree':summary,'status':'prepared'}
+            manifest_raw=_json(manifest)
+            _write(path/'backup.json',manifest_raw,None)
+            record={'schema':1,'action':'delete','operation_id':operation,'folder':selected['folder'],
+                    'backup_root':str(backup_root),'backup_name':name,'server_root':str(server_root),
+                    'source_identity':identity,
+                    'properties':{'old':base64.b64encode(old_properties).decode('ascii'),'new':base64.b64encode(old_properties).decode('ascii')},
+                    'metadata':{'old':None if old_meta is None else base64.b64encode(old_meta).decode('ascii'),'new':base64.b64encode(new_meta).decode('ascii')}}
+            journal=_json(record)
+            _write(self.journal,journal,None)
+            try:
+                self._world_tree(source)
+                if guard is not None and not guard():raise WorldError('服务器在备份期间启动，已取消删除')
+                self._world_identity(source,identity)
+                self._world_tree(source)
+                source.rename(saved)
+                self._world_identity(saved,identity)
+                if guard is not None and not guard():raise WorldError('服务器在备份期间启动，已取消删除')
+                self._world_identity(saved,identity)
+                manifest['tree']=self._world_tree(saved)
+                manifest['status']='archived';new_manifest=_json(manifest)
+                _write(path/'backup.json',new_manifest,manifest_raw);manifest_raw=new_manifest
+                if _read(self.properties)!=old_properties:raise WorldError('服务器配置已改变，未完成删除')
+                _write(self.meta,new_meta,old_meta)
+                manifest['status']='complete';new_manifest=_json(manifest)
+                _write(path/'backup.json',new_manifest,manifest_raw)
+                _write(self.journal,None,journal)
+            except Exception as error:
+                try:
+                    self._rollback_delete(record)
+                    _write(self.journal,None,journal)
+                except (OSError,ValueError) as recovery:
+                    raise WorldError('存档删除未完成，备份和恢复记录已保留，请联系管理员') from recovery
+                raise WorldError('存档删除未完成，原存档已保留，请检查磁盘或文件占用') from error
+            return {'snapshot':self._public(updated,current),'backup_name':name}
 
     def _commit(self,data,old_meta,old_properties,folder,*,created=False,template=None,guard=None):
         if guard is not None and not guard():raise WorldError('服务器已启动，不能修改存档')

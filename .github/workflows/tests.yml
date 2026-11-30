@@ -36,3 +36,5 @@ jobs:
           node tests/js/test-notifications.cjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/js/test-world-ui.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/js/test-world-actions-ui.cjs

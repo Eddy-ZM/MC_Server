@@ -715,7 +715,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not session:
                 return self.respond(401, {'error':'请先登录'})
             try:
-                code, payload = self.app.worlds.list(world_match.group(1))
+                code, payload = self.app.worlds.list(world_match.group(1),
+                                                     is_admin=session.get('user',{}).get('role')=='admin')
             except WorldError:
                 return self.respond(422, {'error':'存档信息无法安全读取，请联系主机管理员检查'})
             except Exception:
@@ -817,20 +818,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
-        world_change = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds/(create|switch)', self.path)
+        world_change = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds/(create|switch|rename|delete)', self.path)
         if world_change:
             key, action = world_change.groups()
             valid = (action == 'create' and set(payload) in ({'name'},{'name','template_id'}) and
                      isinstance(payload.get('name'),str) and len(payload['name']) <= 80 and
                      (payload.get('template_id') is None or isinstance(payload['template_id'],str) and
                       re.fullmatch('[a-z0-9-]{1,80}',payload['template_id'])))
-            valid = valid or (action == 'switch' and set(payload) == {'world_id'} and
+            valid = valid or (action in {'switch','delete'} and set(payload) == {'world_id'} and
                              isinstance(payload.get('world_id'),str) and
                              re.fullmatch('[1-9][0-9]{0,8}',payload['world_id']))
+            valid = valid or (action == 'rename' and set(payload) == {'world_id','name'} and
+                             isinstance(payload.get('world_id'),str) and
+                             re.fullmatch('[1-9][0-9]{0,8}',payload['world_id']) and
+                             isinstance(payload.get('name'),str) and 0<len(payload['name'].strip())<=80 and
+                             len(payload['name'])<=80 and
+                             not any(ord(char)<32 or ord(char)==127 for char in payload['name']))
             if not valid:
                 return self.respond(400, {'error':'存档请求格式不正确'})
             try:
-                code, result = self.app.worlds.change(key,action,payload)
+                if action == 'delete':
+                    if not self.app.users:
+                        return self.respond(403, {'error':'只有管理员可以删除存档'})
+                    # Authority and mutation share the role-store lock, so a
+                    # demotion cannot leave a stale privileged request usable.
+                    with self.app.users.lock:
+                        actor = self.app.users.get(session.get('user_id'))
+                        if not actor or actor['role'] != 'admin':
+                            return self.respond(403, {'error':'只有管理员可以删除存档'})
+                        code, result = self.app.worlds.change(key,action,payload,actor_id=actor['id'])
+                else:
+                    code, result = self.app.worlds.change(key,action,payload)
             except WorldError as error:
                 # Store errors contain reviewed user-facing messages only.
                 return self.respond(422, {'error':str(error)})

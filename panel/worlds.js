@@ -5,10 +5,10 @@
   if (!dialog) return;
   const serverId = /^[a-z0-9-]{1,40}$/, worldId = /^[1-9][0-9]{0,8}$/;
   const templateId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
-  let authenticated = false, identity = null, generation = 0, selected = null;
+  let authenticated = false, identity = null, role = null, generation = 0, selected = null;
   let loading = false, mutation = false, action = '', snapshot = null, statusKnown = false;
   let loadVersion = 0;
-  let servers = new Map(), switches = [];
+  let servers = new Map(), switches = [], editing = null;
   let hooks = {request:null, onBusyChange(){}, onUnauthorized(){}, refreshStatus(){}, isBlocked(){return false;}};
 
   function say(text, kind = 'error') {
@@ -24,7 +24,15 @@
   }
   function canManage() {
     return authenticated && hostReady() && snapshot && snapshot.can_manage === true &&
-      !snapshot.pending_recovery && !loading && !mutation && !hooks.isBlocked();
+      !snapshot.pending_recovery && !loading && !mutation && !editing && !hooks.isBlocked();
+  }
+  function canRename() {
+    return authenticated && snapshot && snapshot.can_rename === true && !snapshot.pending_recovery &&
+      !loading && !mutation && !hooks.isBlocked();
+  }
+  function canDelete(item) {
+    return role === 'admin' && canManage() && snapshot.can_delete === true &&
+      item && !item.current && item.world.available === true;
   }
   function updateControls() {
     const enabled = canManage();
@@ -36,21 +44,31 @@
     for (const item of switches) {
       item.button.disabled = !enabled || item.current || item.unavailable;
       item.button.textContent = mutation && action === item.id ? '正在切换…' : item.current ? '当前存档' : item.unavailable ? '存档文件不在主机上' : '切换到此存档';
+      const isEditing = editing && editing.id === item.id;
+      item.heading.hidden = Boolean(isEditing); item.editor.hidden = !isEditing;
+      item.rename.hidden = Boolean(isEditing); item.remove.hidden = role !== 'admin' || Boolean(isEditing);
+      item.save.hidden = item.cancel.hidden = !isEditing;
+      item.rename.disabled = !canRename(); item.remove.disabled = !canDelete(item);
+      item.save.disabled = !canRename(); item.cancel.disabled = mutation;
+      item.input.disabled = loading || mutation;
+      item.save.textContent = mutation && action === 'rename:' + item.id ? '保存中…' : '保存';
+      item.remove.textContent = mutation && action === 'delete:' + item.id ? '正在备份…' : '删除';
+      item.hint.hidden = role !== 'admin' || !item.current || Boolean(isEditing);
     }
     if (!selected || !dialog.open) { $('world-state').textContent = ''; $('world-state').hidden = true; return; }
     let reason = '';
-    if (mutation) reason = action === 'create' ? '正在创建世界存档，请稍候…' : '正在切换世界存档，请稍候…';
+    if (mutation) reason = action === 'create' ? '正在创建世界存档，请稍候…' : action.startsWith('rename:') ? '正在保存存档名称…' : action.startsWith('delete:') ? '正在备份并删除存档，请稍候…' : '正在切换世界存档，请稍候…';
     else if (loading) reason = '正在读取世界存档…';
     else if (snapshot && snapshot.pending_recovery) reason = snapshot.reason || '上次存档操作尚未完成，请关闭服务器后重新打开存档窗口。';
     else if (!statusKnown) reason = '暂时无法确认服务器状态，请刷新状态后再操作。';
-    else if (!hostReady()) reason = '服务器完全关闭后，才可新建或切换存档。';
+    else if (!hostReady()) reason = '服务器完全关闭后，才可新建、切换或删除存档；名称仍可修改。';
     else if (snapshot && (snapshot.can_manage !== true || snapshot.pending_recovery)) reason = snapshot.reason || '存档暂不可修改，请刷新后重试。';
     else if (hooks.isBlocked()) reason = '其他服务器操作正在进行，请稍候。';
     $('world-state').textContent = reason;
     $('world-state').hidden = !reason;
   }
   function clear() {
-    generation++; loadVersion++; selected = null; snapshot = null; loading = false; switches = [];
+    generation++; loadVersion++; selected = null; snapshot = null; loading = false; switches = []; editing = null;
     $('world-title').textContent = '世界存档';
     $('world-list').replaceChildren(); $('world-name').value = '';
     $('world-template').replaceChildren(); $('world-template').value = '';
@@ -67,10 +85,36 @@
     const uuid = typeof player.uuid === 'string' ? player.uuid.slice(0,80) : '';
     return name || (uuid ? '未识别玩家 · ' + uuid : '未识别玩家');
   }
+  function beginRename(item) {
+    if (!canRename()) return;
+    if (editing) cancelRename();
+    editing = {id:item.id,value:String(item.world.name || '')};
+    item.input.value = editing.value; updateControls();
+    if (item.input.focus) { item.input.focus(); if (item.input.select) item.input.select(); }
+  }
+  function cancelRename() {
+    if (mutation) return;
+    editing = null; updateControls();
+  }
+  async function saveRename(item) {
+    if (!canRename() || !editing || editing.id !== item.id) return;
+    const name = item.input.value.trim();
+    if (!name || name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) {
+      say('存档名称需为 1–80 个字符，不能含控制字符。'); return;
+    }
+    if (name === String(item.world.name || '')) { cancelRename(); return; }
+    editing.value = name;
+    return mutate('rename',{world_id:item.id,name});
+  }
+  async function deleteWorld(item) {
+    if (!canDelete(item)) return;
+    if (!window.confirm('确定删除存档 #' + item.id + '“' + String(item.world.name || '') + '”吗？\n完整存档将保留备份在 D:\\MinecraftServer_Backup\\worlds。')) return;
+    return mutate('delete',{world_id:item.id});
+  }
   function render(data) {
     if (data && data.pending_recovery === true && data.current_id === null &&
         Array.isArray(data.worlds) && data.worlds.length === 0) {
-      snapshot = data; switches = []; $('world-list').replaceChildren();
+      snapshot = data; switches = []; editing = null; $('world-list').replaceChildren();
       $('world-template').replaceChildren(); $('world-template').value = '';
       $('world-template-field').hidden = true; $('world-empty').hidden = true;
       updateControls(); return;
@@ -91,6 +135,8 @@
       const card = document.createElement('article'), heading = document.createElement('h3');
       const state = document.createElement('p'), label = document.createElement('p'), players = document.createElement('ul');
       const button = document.createElement('button'), current = world.id === data.current_id;
+      const tools = document.createElement('div'), editor = document.createElement('div'), input = document.createElement('input'), editNumber = document.createElement('span');
+      const rename = document.createElement('button'), remove = document.createElement('button'), save = document.createElement('button'), cancel = document.createElement('button'), hint = document.createElement('span');
       const unavailable = world.can_switch === false || (world.can_switch === undefined && world.available === false);
       card.className = 'world-card' + (current ? ' is-current' : '');
       heading.textContent = '存档 #' + world.number + (world.name ? ' · ' + String(world.name).slice(0,160) : '');
@@ -107,9 +153,25 @@
         const item = document.createElement('li'); item.textContent = '仅显示部分玩家记录'; players.append(item);
       }
       button.type = 'button'; button.className = current ? 'secondary' : 'world-switch';
-      button.onclick = () => changeWorld(world.id); switches.push({id:world.id,current,unavailable,button});
-      card.append(heading,state,label,players,button); $('world-list').append(card);
+      tools.className = 'world-row-actions'; editor.className = 'world-name-editor'; editor.hidden = true;
+      input.type = 'text'; input.maxLength = 80; input.autocomplete = 'off'; input.ariaLabel = '存档 #' + world.number + '名称';
+      editNumber.className = 'world-edit-number'; editNumber.textContent = '#' + world.number;
+      editor.append(input,editNumber); rename.textContent = '改名'; rename.className = cancel.className = 'secondary'; remove.className = 'world-delete';
+      save.textContent = '保存'; cancel.textContent = '取消'; hint.className = 'world-action-help'; hint.textContent = '先切换后删除';
+      for (const control of [rename,remove,save,cancel]) control.type = 'button';
+      const item = {id:world.id,world,current,unavailable,button,heading,editor,input,rename,remove,save,cancel,hint};
+      rename.onclick = () => beginRename(item); remove.onclick = () => deleteWorld(item);
+      save.onclick = () => saveRename(item); cancel.onclick = cancelRename;
+      input.oninput = () => { if (editing && editing.id === item.id) editing.value = input.value; };
+      input.onkeydown = event => {
+        if (event.key === 'Enter') { event.preventDefault(); void saveRename(item); }
+        if (event.key === 'Escape' && !mutation) { event.preventDefault(); if (event.stopPropagation) event.stopPropagation(); cancelRename(); }
+      };
+      if (editing && editing.id === item.id) input.value = editing.value;
+      button.onclick = () => changeWorld(world.id); switches.push(item);
+      tools.append(rename,remove,save,cancel,hint); card.append(heading,state,label,players,editor,tools,button); $('world-list').append(card);
     }
+    if (editing && !switches.some(item=>item.id===editing.id)) editing = null;
     const templates = Array.isArray(data.templates) ? data.templates : [];
     const previousTemplate = $('world-template').value;
     $('world-template').replaceChildren();
@@ -148,14 +210,16 @@
     updateControls(); void refresh();
   }
   async function mutate(kind, payload) {
-    if (!canManage() || !selected || !hooks.request) return;
+    const row = switches.find(item=>item.id===payload.world_id);
+    if (!(kind === 'rename' ? canRename() : kind === 'delete' ? canDelete(row) : canManage()) || !selected || !hooks.request) return;
     const id = selected, version = generation;
-    mutation = true; action = kind === 'create' ? 'create' : payload.world_id;
+    mutation = true; action = kind === 'create' ? 'create' : kind === 'switch' ? payload.world_id : kind + ':' + payload.world_id;
     hooks.onBusyChange(); updateControls();
     try {
       const data = await hooks.request('/api/servers/' + id + '/worlds/' + kind,payload,120000);
       if (!active(version,id)) return;
-      say(data.message || (kind === 'create' ? '新存档已创建，下次开服将使用此存档。' : '存档已切换，下次开服生效。'),'success');
+      say(data.message || (kind === 'create' ? '新存档已创建，下次开服将使用此存档。' : kind === 'rename' ? '存档名称已修改。' : kind === 'delete' ? '存档已删除并保留备份。' : '存档已切换，下次开服生效。'),'success');
+      if (kind === 'rename') editing = null;
       $('world-name').value = '';
     } catch (error) {
       if (!active(version,id)) return;
@@ -189,9 +253,10 @@
   window.WorldPanel = Object.freeze({
     configure(options) { hooks = {...hooks,...options}; }, open, close, refresh,
     isBusy() { return mutation; }, updateControls,
-    setAuthenticated(active,userId) {
-      if (authenticated !== active || identity !== userId) close();
-      authenticated = Boolean(active); identity = active ? userId : null; updateControls();
+    setAuthenticated(active,userId,userRole='user') {
+      const nextRole = active && userRole === 'admin' ? 'admin' : active ? 'user' : null;
+      if (authenticated !== Boolean(active) || identity !== userId || role !== nextRole) close();
+      authenticated = Boolean(active); identity = active ? userId : null; role = nextRole; updateControls();
     },
     setServers(list) {
       servers = new Map((Array.isArray(list) ? list : []).map(server=>[server.id,server])); statusKnown = true;

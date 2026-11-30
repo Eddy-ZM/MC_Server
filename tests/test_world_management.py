@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import threading
+import tempfile
 from unittest import mock
 
 import panel
@@ -23,7 +24,53 @@ class WorldManagementTests(test_panel.Fixture):
         (self.world/'playerdata'/(self.uuid+'.dat')).write_bytes(b'player fixture')
         (self.cwd/'usercache.json').write_text(json.dumps([{'uuid':self.uuid,'name':'ExamplePlayer'}]),'utf-8')
         self.shutdowns=ShutdownScheduler(self.manager,self.root/'shutdowns.json')
-        self.service=WorldManagement(self.manager,self.shutdowns,threading.RLock())
+        outside=self.enterContext(tempfile.TemporaryDirectory(prefix='mc-world-backup-'))
+        self.backups=Path(outside).resolve()/'worlds'
+        self.service=WorldManagement(self.manager,self.shutdowns,threading.RLock(),backup_root=self.backups)
+
+    def test_rename_online_changes_only_display_name(self):
+        self.service.list('first')
+        original=self.props.read_bytes()
+        with mock.patch.object(self.service,'_stopped',return_value=False):
+            code,data=self.service.change('first','rename',{'world_id':'1','name':'朋友们的世界'})
+            self.assertEqual(code,200)
+            snapshot=self.service.list('first',is_admin=True)[1]
+        self.assertTrue(snapshot['can_rename']);self.assertFalse(snapshot['can_manage'])
+        self.assertFalse(snapshot['can_delete'])
+        self.assertEqual(snapshot['worlds'][0]['name'],'朋友们的世界')
+        self.assertEqual(snapshot['worlds'][0]['id'],'1')
+        self.assertEqual(self.props.read_bytes(),original)
+        self.assertEqual((self.world/'level.dat').read_bytes(),b'original world')
+        self.popen.assert_not_called()
+
+    def test_deletion_requires_authorized_actor_and_fully_stopped(self):
+        self.assertEqual(self.service.change('first','delete',{'world_id':'1'})[0],403)
+        with mock.patch.object(self.service,'_stopped',return_value=False):
+            self.assertEqual(self.service.change('first','delete',{'world_id':'1'},actor_id='admin')[0],409)
+        self.assertTrue(self.world.is_dir());self.assertFalse(self.backups.exists())
+
+    def test_admin_archives_only_old_world_and_keeps_selected_world(self):
+        self.service.change('first','create',{'name':'New world'})
+        before=self.props.read_bytes()
+        self.assertFalse(self.service.list('first')[1]['can_delete'])
+        self.assertTrue(self.service.list('first',is_admin=True)[1]['can_delete'])
+        code,data=self.service.change('first','delete',{'world_id':'1'},actor_id='verified-admin')
+        self.assertEqual(code,200)
+        archived=self.backups/data['backup_name']
+        saved=list(archived.rglob('level.dat'))
+        self.assertEqual(len(saved),1);self.assertEqual(saved[0].read_bytes(),b'original world')
+        self.assertFalse(self.world.exists())
+        self.assertEqual(self.props.read_bytes(),before)
+        current=self.service.list('first')[1]
+        self.assertEqual(current['current_id'],'2');self.assertEqual([item['id'] for item in current['worlds']],['2'])
+        self.assertEqual(self.service.change('first','create',{'name':''})[0],201)
+        self.assertEqual(self.service.list('first')[1]['current_id'],'3')
+
+    def test_pending_running_world_cannot_be_renamed_or_recovered(self):
+        store=mock.Mock();store.pending_recovery.return_value=True
+        with mock.patch.object(world_management,'WorldStore',return_value=store),mock.patch.object(self.service,'_stopped',return_value=False):
+            self.assertEqual(self.service.change('first','rename',{'world_id':'1','name':'Blocked'})[0],409)
+        store.recover.assert_not_called();store.rename.assert_not_called()
 
     def test_existing_world_players_create_and_switch_keep_old_world(self):
         code,snapshot=self.service.list('first')

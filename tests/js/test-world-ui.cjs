@@ -36,7 +36,8 @@ function environment(){
  env.expire=()=>{for(const[id,timer]of timers){assert.equal(timer.ms,3000);timers.delete(id);timer.callback();}};
  return env;
 }
-(async()=>{
+module.exports={environment,world,settle,deferred};
+if(require.main===module)(async()=>{
  let passed=0;const test=async(name,run)=>{await run();passed++;console.log('PASS: '+name);};
  await test('anonymous callers never open or read worlds',async()=>{const e=environment();e.panel.setServers(e.servers);await e.open();await e.submit();assert.equal(e.calls.length,0);assert.equal(e.$('world-dialog').open,false);});
  await test('ordinary login opens independent dialog and shows stable numbers players and ungenerated world',async()=>{const e=environment();await e.login();assert.equal(e.$('world-dialog').open,true);assert.equal(e.calls[0].url,'/api/servers/first/worlds');assert.match(e.text(),/存档 #1/);assert.match(e.text(),/Alex/);assert.match(e.text(),/待首次开服生成/);assert.match(e.text(),/暂无玩家记录/);assert.equal(e.$('world-list').children[0].children.at(-1).disabled,true);});

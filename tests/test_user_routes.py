@@ -53,7 +53,7 @@ class UserHTTPTests(test_panel.Fixture):
         with (mock.patch.object(self.app.worlds,'list',return_value=(200,{'worlds':[],'can_manage':False})) as listing,
               mock.patch.object(self.app.worlds,'change',return_value=(201,{'message':'done'})) as change):
             self.assertEqual(self.request('GET','/api/servers/first/worlds')[0],200)
-            listing.assert_called_once_with('first')
+            listing.assert_called_once_with('first',is_admin=False)
             self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':''},{'X-CSRF-Token':'bad'})[0],403)
             self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':''},{'Origin':'https://other.invalid'})[0],403)
             change.assert_not_called()
@@ -77,6 +77,53 @@ class UserHTTPTests(test_panel.Fixture):
         with mock.patch.object(panel,'LOG'),mock.patch.object(self.app.worlds,'list',side_effect=OSError('private-path-secret')):
             code,data,_=self.request('GET','/api/servers/first/worlds')
         self.assertEqual(code,503);self.assertNotIn('private-path-secret',json.dumps(data))
+
+    def test_world_rename_available_to_standard_user_with_exact_body_and_csrf(self):
+        self.login_user('PlayerOne')
+        path='/api/servers/first/worlds/rename'
+        valid={'world_id':'1','name':'New world name'}
+        with mock.patch.object(self.app.worlds,'change',return_value=(200,{'message':'renamed'})) as change:
+            self.assertEqual(self.request('POST',path,valid,{'X-CSRF-Token':'bad'})[0],403)
+            for bad in ({'world_id':'1','name':''},{'world_id':'1','name':'  '},
+                        {'world_id':'1','name':'x'*81},{'world_id':'1','name':'line\nbreak'},
+                        {'world_id':'../world','name':'bad'},dict(valid,folder='other')):
+                self.assertEqual(self.request('POST',path,bad)[0],400)
+            change.assert_not_called()
+            self.assertEqual(self.request('POST',path,valid)[0],200)
+            change.assert_called_once_with('first','rename',valid)
+
+    def test_world_delete_requires_current_admin_role_and_trusted_actor(self):
+        path='/api/servers/first/worlds/delete';payload={'world_id':'2'}
+        self.assertEqual(self.request('POST',path,payload)[0],401)
+        player=self.login_user('PlayerOne')
+        with mock.patch.object(self.app.worlds,'change',return_value=(200,{'message':'archived'})) as change:
+            self.assertEqual(self.request('POST',path,payload)[0],403)
+            change.assert_not_called()
+            self.store.set_role(player['id'],'admin')
+            self.assertEqual(self.request('POST',path,payload)[0],200)
+            change.assert_called_once_with('first','delete',payload,actor_id=player['id'])
+            self.store.set_role(player['id'],'user');change.reset_mock()
+            self.assertEqual(self.request('POST',path,payload)[0],403)
+            change.assert_not_called()
+
+    def test_world_delete_csrf_and_payload_cannot_change_backup_location(self):
+        self.login_user();path='/api/servers/first/worlds/delete'
+        with mock.patch.object(self.app.worlds,'change') as change:
+            self.assertEqual(self.request('POST',path,{'world_id':'2'},{'X-CSRF-Token':'bad'})[0],403)
+            for bad in ({'world_id':2},{'world_id':'../world'},{'world_id':'2','backup_root':'elsewhere'},
+                        {'world_id':'2','actor_id':'admin'}):
+                self.assertEqual(self.request('POST',path,bad)[0],400)
+            change.assert_not_called()
+
+    def test_world_get_exposes_delete_capability_only_to_admin(self):
+        self.login_user('PlayerOne')
+        with mock.patch.object(self.app.worlds,'list',return_value=(200,{})) as listing:
+            self.request('GET','/api/servers/first/worlds')
+            listing.assert_called_once_with('first',is_admin=False)
+        self.login_user()
+        with mock.patch.object(self.app.worlds,'list',return_value=(200,{})) as listing:
+            self.request('GET','/api/servers/first/worlds')
+            listing.assert_called_once_with('first',is_admin=True)
 
     def test_server_deletion_requires_login_current_admin_and_csrf(self):
         with mock.patch.object(self.app,'delete_server') as delete:

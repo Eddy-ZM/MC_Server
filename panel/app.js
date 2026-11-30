@@ -132,7 +132,7 @@ function loggedIn(active, user) {
     window.ImportPanel.setCsrf(csrf);
     window.ImportPanel.setAuthenticated(active);
   }
-  if (window.WorldPanel) window.WorldPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null);
+  if (window.WorldPanel) window.WorldPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   updateButtons();
 }
 
