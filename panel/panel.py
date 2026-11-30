@@ -550,7 +550,7 @@ class Application:
                        '/gateways.js': ('text/javascript; charset=utf-8', (BASE / 'gateways.js').read_bytes()),
                        '/gateways.css': ('text/css; charset=utf-8', (BASE / 'gateways.css').read_bytes())}
         self.assets['/admin']=self.assets['/']
-        for name,kind in (('admin.js','text/javascript'),('admin.css','text/css'),('minecraft-theme.css','text/css')):
+        for name,kind in (('admin.js','text/javascript'),('maintenance.js','text/javascript'),('admin.css','text/css'),('minecraft-theme.css','text/css')):
             self.assets['/'+name]=(kind+'; charset=utf-8',(BASE/name).read_bytes())
 
     @property
@@ -841,7 +841,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers={'Retry-After':str(state['retry_after'])}
         if html:
             return self.respond(503,maintenance_page(),'text/html; charset=utf-8',headers=headers,
-                csp="default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+                csp="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         return self.respond(503,{'code':'maintenance','error':state['message'],'retry_after':state['retry_after'],'maintenance_enabled':True},headers=headers)
 
     def _maintenance_gate(self, *, post=False):

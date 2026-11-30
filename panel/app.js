@@ -94,6 +94,7 @@ function updateAdminMaintenanceNotice() {
     if (show) document.body.setAttribute('data-maintenance-entry', 'true');
     else document.body.removeAttribute('data-maintenance-entry');
   }
+  if (window.MaintenanceRecovery) window.MaintenanceRecovery.sync();
 }
 
 function observeAdminMaintenance(path, data, version) {

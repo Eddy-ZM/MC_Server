@@ -140,13 +140,14 @@ class MaintenanceTests(unittest.TestCase):
         self.assertCountEqual(results, ['saved', 'conflict'])
         self.assertTrue(MaintenanceStore(self.path).snapshot()['enabled'])
 
-    def test_page_is_standalone_utf8_with_retry_and_admin_entry(self):
+    def test_page_is_utf8_with_local_recovery_script_retry_and_admin_entry(self):
         page = maintenance.maintenance_page()
         self.assertIsInstance(page, bytes)
         text = page.decode('utf-8')
         for value in ('503 Service Unavailable', maintenance.MESSAGE, 'href="/"', 'href="/admin?login=1"', 'width=device-width', '<style>'):
             self.assertIn(value, text)
-        self.assertNotIn('<script', text)
+        self.assertIn('<script defer src="/maintenance.js"></script>', text)
+        self.assertIn('data-maintenance-page="true"', text)
         self.assertNotIn('https://', text)
         self.assertNotIn('http://', text)
 

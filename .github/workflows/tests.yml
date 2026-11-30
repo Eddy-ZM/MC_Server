@@ -49,3 +49,5 @@ jobs:
           node tests/js/test-gateway-ui.cjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/js/test-admin-ui.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/js/test-maintenance-ui.cjs

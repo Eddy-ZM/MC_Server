@@ -110,7 +110,7 @@ main{flex:1;display:grid;place-items:center;padding:28px 20px}.notice{width:100%
 .code{font-size:14px;color:#4b5545;letter-spacing:.04em;font-family:ui-monospace,Consolas,monospace}h1{font-size:clamp(24px,5vw,34px);margin:16px 0}p{font-size:17px;line-height:1.8;margin:16px 0 26px}
 .actions{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}a{display:inline-block;padding:12px 22px;text-decoration:none;border:3px solid #383023;background:#ab8359;color:#201c15;box-shadow:inset 3px 3px #d2af80,inset -3px -3px #755235}a.primary{background:#3c8527;color:#fff;box-shadow:inset 3px 3px #64a74d,inset -3px -3px #28591b}a:active{transform:translateY(2px)}a:focus-visible{outline:3px solid #153f87;outline-offset:4px}
 footer{text-align:center;font-size:12px;padding:16px 12px;border-top:1px solid #000;color:#f0ebda;background:#5f4734}
-</style></head><body><main><section class="notice" aria-labelledby="title">
+</style><script defer src="/maintenance.js"></script></head><body data-maintenance-page="true"><main><section class="notice" aria-labelledby="title">
 <div class="code">HTTP 503 Service Unavailable</div><h1 id="title">网站正在维护</h1>
 <p>''' + MESSAGE + '''</p><nav class="actions" aria-label="维护页面操作">
 <a class="primary" href="/">重试</a><a href="/admin?login=1">管理员入口</a>

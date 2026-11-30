@@ -10,7 +10,14 @@
 #gateway-address{display:block;margin-top:5px;font:inherit;font-weight:600;overflow-wrap:anywhere;user-select:all}
 .gateway-toolbar{display:flex;justify-content:flex-end;margin:12px 0}
 .gateway-toolbar button,#gateway-admin-actions button{font-size:14px;padding:9px 12px}
-#gateway-progress{width:100%;height:14px}
+#gateway-progress{width:100%;height:14px;appearance:none;-webkit-appearance:none;border:1px solid #302c22;border-radius:0;background:#d6d9cc;overflow:hidden}
+#gateway-progress::-webkit-progress-bar{background:transparent}
+#gateway-progress::-webkit-progress-value{background:#3c8527}
+#gateway-progress::-moz-progress-bar{background:#3c8527}
+#gateway-progress:not([value]){background:repeating-linear-gradient(135deg,#3c8527 0 14px,#80ae6b 14px 28px);background-size:40px 40px;animation:gateway-progress-flow 1s linear infinite}
+#gateway-progress:not([value])::-moz-progress-bar{background:transparent}
+@keyframes gateway-progress-flow{to{background-position:40px 0}}
+@media(prefers-reduced-motion:reduce){#gateway-progress:not([value]){animation:none}}
 #gateway-plan,#gateway-warnings{font-size:14px;line-height:1.7;overflow-wrap:anywhere;padding-left:20px}
 #gateway-warnings:empty,#gateway-plan:empty{display:none}
 #gateway-validation{font-size:14px;line-height:1.7;color:#735b19;background:#fbf7e8;border:1px solid #e7dec1;border-radius:8px;padding:10px 12px}

@@ -53,7 +53,108 @@ if(require.main===module)(async()=>{
  await test('renderer selects only public fields and treats content as literal text',async()=>{const e=environment();e.data.plan.components[0]={name:'<img onerror=never>',version:'1',path:'C:\\PRIVATE\\artifact.jar',secret:'MUST_NOT_RENDER'};e.data.plan.secret='HIDDEN';e.data.reason='C:\\PRIVATE\\reason';e.data.plan.warnings=['token=PRIVATE_TOKEN'];e.data.worlds[0].name='<script>NO_EXECUTE</script>';await e.login();assert.match(e.text(),/<img onerror=never>/);assert.match(e.text(),/<script>NO_EXECUTE/);assert.doesNotMatch(e.text(),/PRIVATE|MUST_NOT_RENDER|HIDDEN/);});
  await test('unsafe or malformed public addresses cannot become connection links',async()=>{const e=environment();e.data.public_address='javascript:alert(1)';await e.login();assert.equal(e.$('gateway-address-section').hidden,true);assert.equal(e.$('gateway-address').textContent,'');});
  await test('only an open authenticated dialog polls and closing clears the timer',async()=>{const e=environment();await e.login();assert.equal(e.calls.length,1);await e.advance(3000);assert.equal(e.calls.length,2);e.panel.close();const before=e.calls.length;await e.advance(9000);assert.equal(e.calls.length,before);assert.equal(e.timers.size,0);assert.equal(e.$('gateway-world-list').children.length,0);});
+ await test('the initial load has feedback while repeated reads keep the displayed dialog steady',async()=>{
+  const e=environment(),first=deferred();e.route=()=>first.promise;
+  e.panel.setAuthenticated(true,'player','admin');e.panel.setServers(e.servers);e.panel.open('first');
+  assert.equal(e.$('gateway-loading').hidden,false);assert.equal(e.$('gateway-check').disabled,true);
+  first.resolve(structuredClone(e.data));await settle();
+  const row=e.$('gateway-world-list').children[0],pending=deferred();e.route=()=>pending.promise;
+  await e.advance(3000);
+  assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.$('gateway-check').disabled,false);
+  assert.equal(e.$('gateway-refresh').disabled,false);assert.equal(e.$('gateway-world-list').children[0],row);
+  await e.panel.refresh();assert.equal(e.calls.length,2);
+  pending.resolve(structuredClone(e.data));await settle();assert.equal(e.$('gateway-loading').hidden,true);
+ });
+ await test('identical periodic responses preserve plan warnings and world nodes and scroll position',async()=>{
+  const e=environment();e.data.plan.warnings=['正版客户端仍需验收'];await e.login();
+  const ids=['gateway-plan','gateway-warnings','gateway-world-list'];
+  const before=ids.map(id=>e.$(id).children.slice());e.$('gateway-dialog').scrollTop=240;
+  e.data.internal_revision='unrelated metadata';await e.advance(12000);
+  for(let i=0;i<ids.length;i++){assert.equal(e.$(ids[i]).children.length,before[i].length);for(let j=0;j<before[i].length;j++)assert.equal(e.$(ids[i]).children[j],before[i][j]);}
+  assert.equal(e.$('gateway-dialog').scrollTop,240);assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.calls.length,5);
+ });
+ await test('changed visible facts and worlds update without rebuilding unaffected sections',async()=>{
+  const e=environment();e.data.plan.warnings=['仍需验证'];await e.login();
+  const warning=e.$('gateway-warnings').children[0],world=e.$('gateway-world-list').children[0];
+  e.data.plan.components[0].version='next';e.data.worlds[0].state='running';e.data.worlds[0].players=2;
+  await e.advance(3000);assert.match(e.text(),/next/);assert.match(e.text(),/运行中 · 2 人/);
+  assert.notEqual(e.$('gateway-world-list').children[0],world);assert.equal(e.$('gateway-warnings').children[0],warning);
+  e.data.worlds=[];await e.advance(3000);assert.equal(e.$('gateway-world-list').children.length,0);assert.equal(e.$('gateway-worlds-empty').hidden,false);
+ });
+ await test('a failed background read keeps the last content visible but withdraws action authority',async()=>{
+  const e=environment();await e.login();const row=e.$('gateway-world-list').children[0];
+  e.route=()=>{throw new Error('temporary read failure');};await e.advance(3000);
+  assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.$('gateway-world-list').children[0],row);
+  await e.click('prepare');assert.equal(e.posts().length,0);
+  e.route=()=>structuredClone(e.data);await e.advance(3000);
+  assert.equal(e.$('gateway-world-list').children[0],row);assert.equal(e.$('gateway-check').disabled,false);
+ });
+ await test('an action supersedes a silent read and ignores its late response',async()=>{
+  const e=environment();await e.login();const pending=deferred(),stale=structuredClone(e.data);let reads=0;
+  e.route=(url,body)=>{if(body){Object.assign(e.data,{status:'prepared',can_enable:true});return{message:'queued'};}return ++reads===1?pending.promise:structuredClone(e.data);};
+  await e.advance(3000);assert.equal(e.calls.length,2);await e.click('check');
+  assert.equal(e.posts().length,1);assert.equal(e.$('gateway-status').textContent,'组件已准备');
+  pending.resolve(stale);await settle();assert.equal(e.$('gateway-status').textContent,'组件已准备');
+  assert.equal(e.$('gateway-enable').disabled,false);await e.advance(3000);assert.equal(e.$('gateway-status').textContent,'组件已准备');
+ });
  await test('background preparation remains busy while observed and stops upon completion',async()=>{const e=environment();e.data.status='preparing';e.data.progress={message:'正在复制独立副本',percent:35};e.data.can_prepare=false;await e.login();assert.equal(e.panel.isBusy(),true);assert.equal(e.$('gateway-progress-section').hidden,false);assert.equal(e.$('gateway-progress').value,35);await e.click('check');assert.equal(e.posts().length,0);e.data.status='prepared';e.data.can_enable=true;await e.advance(3000);assert.equal(e.panel.isBusy(),false);assert.equal(e.$('gateway-enable').disabled,false);});
+ await test('check and preparation immediately show persistent indeterminate progress during submission',async()=>{
+  for(const action of ['check','prepare']){
+   const e=environment();await e.login();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);
+   const task=e.click(action);assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,/正在提交/);
+   assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);
+   await e.advance(3000);assert.equal(e.$('notice-banner').hidden,true);assert.equal(e.$('gateway-progress-section').hidden,false);
+   pending.resolve({message:'queued'});await task;
+  }
+ });
+ await test('accepted preparation keeps progress through the first status gap and hides it upon completion',async()=>{
+  const e=environment();await e.login();await e.click('prepare');
+  assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,/已提交.*等待/);
+  e.data.status='preparing';await e.advance(3000);assert.equal(e.$('gateway-progress-section').hidden,false);
+  assert.match(e.$('gateway-progress-label').textContent,/正在准备/);assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);
+  e.data.status='prepared';await e.advance(3000);assert.equal(e.$('gateway-progress-section').hidden,true);
+  e.panel.close();await e.open();assert.equal(e.$('gateway-progress-section').hidden,true);
+ });
+ await test('active backend phases show indeterminate progress even without a progress object',async()=>{
+  for(const [status,label] of [['checking',/正在检查/],['preparing',/正在准备/],['stopping',/正在保存/]]){
+   const e=environment();e.data.status=status;delete e.data.progress;await e.login();
+   assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,label);
+   assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);
+  }
+ });
+ await test('real progress values and phase messages update without retaining an invented percentage',async()=>{
+  const e=environment();e.data.status='preparing';e.data.progress={message:'正在获取组件',percent:0};await e.login();
+  assert.equal(e.$('gateway-progress').value,0);assert.equal(e.$('gateway-progress-label').textContent,'正在获取组件');
+  e.data.progress={message:'正在创建独立实例和存档副本'};await e.advance(3000);
+  assert.equal(e.$('gateway-progress-label').textContent,e.data.progress.message);assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);
+  e.data.status='prepared';e.data.progress={message:'HISTORICAL_PROGRESS',percent:100};await e.advance(3000);
+  assert.equal(e.$('gateway-progress-section').hidden,true);assert.equal(e.$('gateway-progress-label').textContent,'');
+ });
+ await test('temporary read errors keep current preparation progress until a failed result is observed',async()=>{
+  const e=environment();await e.login();await e.click('prepare');
+  e.route=()=>{throw new Error('temporary read failure');};await e.advance(3000);
+  assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,/等待/);
+  e.data.status='failed';e.route=()=>structuredClone(e.data);await e.advance(3000);
+  assert.equal(e.$('gateway-progress-section').hidden,true);assert.equal(e.$('gateway-progress-label').textContent,'');
+ });
+ await test('enable disable and backup removal display progress while their foreground request is pending',async()=>{
+  for(const action of ['enable','disable','remove']){
+   const e=environment();Object.assign(e.data,{can_enable:true,can_disable:true,can_remove:true});await e.login();
+   const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);const task=e.click(action);
+   assert.equal(e.$('gateway-progress-section').hidden,false);assert.match(e.$('gateway-progress-label').textContent,/正在/);
+   assert.equal(Object.hasOwn(e.$('gateway-progress'),'value'),false);pending.resolve({message:'done'});await task;
+   assert.equal(e.$('gateway-progress-section').hidden,true);
+  }
+ });
+ await test('closing or logging out removes current progress and cannot restore it from a late response',async()=>{
+  for(const logout of [false,true]){
+   const e=environment();await e.login();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);
+   const task=e.click('prepare');assert.equal(e.$('gateway-progress-section').hidden,false);
+   if(logout)e.panel.setAuthenticated(false,null);else e.panel.close();
+   assert.equal(e.$('gateway-progress-section').hidden,true);pending.resolve({message:'queued'});await task;
+   assert.equal(e.$('gateway-progress-section').hidden,true);assert.equal(e.$('gateway-progress-label').textContent,'');
+  }
+ });
  await test('deferred mutation prevents repeated submission refresh or reopening',async()=>{const e=environment();await e.login();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);const task=e.click('prepare');assert.equal(e.panel.isBusy(),true);assert.equal(e.$('gateway-prepare').textContent,'正在提交…');await e.click('prepare');await e.click('check');await e.panel.refresh();await e.open();assert.equal(e.posts().length,1);e.data.status='prepared';pending.resolve({message:'submitted'});await task;assert.equal(e.panel.isBusy(),false);});
  await test('closing before a late GET cannot repopulate an old dialog',async()=>{const e=environment(),pending=deferred();e.route=()=>pending.promise;e.panel.setAuthenticated(true,'player','admin');e.panel.setServers(e.servers);e.panel.open('first');e.panel.close();pending.resolve(structuredClone(e.data));await settle();assert.equal(e.$('gateway-dialog').open,false);assert.equal(e.$('gateway-world-list').children.length,0);assert.equal(e.timers.size,0);});
  await test('downgrade closes administrator UI and suppresses an old mutation result',async()=>{const e=environment();await e.login();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);const task=e.click('prepare');e.panel.setAuthenticated(true,'player','user');pending.resolve({message:'OLD_ADMIN_RESULT'});await task;assert.equal(e.$('gateway-dialog').open,false);assert.equal(e.$('gateway-admin-actions').hidden,true);assert.notEqual(e.$('notice-text').textContent,'OLD_ADMIN_RESULT');});

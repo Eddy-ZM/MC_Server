@@ -81,6 +81,29 @@ class MaintenanceHTTPTests(unittest.TestCase):
         self.assertNotIn('Retry-After',headers)
         self.assertEqual(self.request('GET','/')[0],200)
 
+    def test_recovery_page_can_fetch_local_script_and_observe_maintenance_end(self):
+        self.switch(True)
+        code,page,headers=self.request('GET','/')
+        self.assertEqual(code,503)
+        self.assertIn(b'data-maintenance-page="true"',page)
+        self.assertIn(b'<script defer src="/maintenance.js"></script>',page)
+        csp=headers['Content-Security-Policy']
+        self.assertIn("script-src 'self'",csp)
+        self.assertIn("connect-src 'self'",csp)
+        self.assertNotIn("script-src 'unsafe-inline'",csp)
+        code,script,headers=self.request('GET','/maintenance.js')
+        self.assertEqual(code,200)
+        self.assertIn('javascript',headers['Content-Type'])
+        self.assertEqual(script,self.app.assets['/maintenance.js'][1])
+        self.assertEqual(headers['Cache-Control'],'no-store')
+        self.assertIs(self.request('GET','/api/maintenance')[1]['enabled'],True)
+        self.switch(False)
+        code,state,headers=self.request('GET','/api/maintenance')
+        self.assertEqual(code,200)
+        self.assertIs(state['enabled'],False)
+        self.assertEqual(headers['Cache-Control'],'no-store')
+        self.assertEqual(self.request('GET','/')[0],200)
+
     def test_admin_login_rechecks_role_if_changed_during_password_authentication(self):
         player=self.login_user('PlayerOne');self.store.set_role(player['id'],'admin')
         self.switch(True)

@@ -9,7 +9,8 @@
   const names = {check:'检查适配',prepare:'准备组件和副本',enable:'启用入口',disable:'停用入口',remove:'备份并移除入口'};
   const actions = Object.keys(names);
   let authenticated=false, identity=null, role=null, selected=null, generation=0, loadVersion=0;
-  let snapshot=null, loading=false, mutation=false, action='', timer=null, statusKnown=false;
+  let snapshot=null, loading=false, reading=false, rendered=false, mutation=false, action='', timer=null, statusKnown=false;
+  const sectionKeys=new Map();
   let currentTask=null;
   let servers=new Map();
   let hooks={request:null,onBusyChange(){},onUnauthorized(){},refreshStatus(){},isBlocked(){return false;}};
@@ -37,6 +38,21 @@
     if (name==='check') return true;
     return Boolean(stopped() && snapshot['can_'+name]===true);
   }
+  function updateProgress() {
+    const working=snapshot && ['checking','preparing','stopping'].includes(snapshot.status);
+    const show=Boolean(authenticated && dialog.open && selected && (working || mutation || currentTask));
+    $('gateway-progress-section').hidden=!show;
+    if(!show){$('gateway-progress-label').textContent='';$('gateway-progress').removeAttribute('value');return;}
+    const progress=working && snapshot.progress && typeof snapshot.progress==='object'?snapshot.progress:null;
+    const submitting={check:'正在提交适配检查，请稍候…',prepare:'正在提交准备任务，请稍候…',
+      enable:'正在启用入口，请稍候…',disable:'正在停用入口，请稍候…',remove:'正在备份并移除入口，请稍候…'};
+    const waiting=currentTask && (currentTask.name==='check'?'适配检查已提交，正在等待检查结果…':'准备任务已提交，正在等待组件和副本准备结果…');
+    const fallback=working?(snapshot.status==='checking'?'正在检查适配，请稍候…':snapshot.status==='stopping'?'正在保存并关闭入口，请稍候…':'正在准备组件和存档副本，请稍候…')
+      :mutation?(submitting[action]||'正在处理入口操作，请稍候…'):waiting;
+    $('gateway-progress-label').textContent=(progress && publicText(progress.message,'').trim()) || fallback;
+    const percent=progress && Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
+    if(percent===null)$('gateway-progress').removeAttribute('value');else $('gateway-progress').value=percent;
+  }
   function updateControls() {
     $('gateway-refresh').disabled=loading || mutation;
     $('gateway-admin-actions').hidden=!admin();
@@ -47,10 +63,11 @@
         ? name==='check'?'正在检查适配…':name==='remove'?'正在备份…':mutation?'正在提交…':'正在准备…' : names[name];
     }
     $('gateway-loading').hidden=!loading;
+    updateProgress();
   }
   function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
   function clear() {
-    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;currentTask=null;
+    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;reading=false;rendered=false;currentTask=null;sectionKeys.clear();
     $('gateway-title').textContent='存档入口';$('gateway-status').textContent='';$('gateway-reason').textContent='';
     $('gateway-status').dataset.state='';$('gateway-reason').dataset.state='';
     $('gateway-address').textContent='';$('gateway-address-section').hidden=true;
@@ -84,6 +101,11 @@
       say(data.runtime_verified===true?'组件和存档副本已准备。':'组件和存档副本已准备；还需实际客户端登录及选档验收。','success');
     }
   }
+  function renderSection(id,items,create) {
+    const key=JSON.stringify(items);
+    if(sectionKeys.get(id)===key)return;
+    $(id).replaceChildren(...items.map(create));sectionKeys.set(id,key);
+  }
   function render(data) {
     if (!data || data.id!==selected || !Object.hasOwn(labels,data.status) || typeof data.enabled!=='boolean')
       throw new Error('入口状态暂不可用，请刷新后重试。');
@@ -95,44 +117,45 @@
     const addressMatch=/^(?:[A-Za-z0-9][A-Za-z0-9.-]{0,250}|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$/.exec(address);
     const validAddress=addressMatch && Number(addressMatch[1])>=1 && Number(addressMatch[1])<=65535;
     $('gateway-address-section').hidden=!validAddress;$('gateway-address').textContent=validAddress?address:'';
-    const progress=data.progress && typeof data.progress==='object'?data.progress:null;
-    $('gateway-progress-section').hidden=!progress || !['checking','preparing','stopping'].includes(data.status);
-    $('gateway-progress-label').textContent=progress?publicText(progress.message,'正在处理入口，请稍候…'):'';
-    const percent=progress && Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
-    if(percent===null)$('gateway-progress').removeAttribute('value');else $('gateway-progress').value=percent;
-    const list=$('gateway-plan');list.replaceChildren();
     const plan=data.plan && typeof data.plan==='object'?data.plan:{};
     const forwarding={modern:'现代身份转发',legacy:'本机兼容身份转发',bungeeguard:'带密钥身份转发'};
     const facts=[['Minecraft',plan.minecraft],['加载器',plan.loader],['正版身份',plan.forwarding_mode?(forwarding[plan.forwarding_mode]||'等待适配验证'):null]];
-    for(const [title,value] of facts){const text=publicText(value,'',100);if(text){const item=document.createElement('li');item.textContent=title+'：'+text;list.append(item);}}
+    const details=[];
+    for(const [title,value] of facts){const text=publicText(value,'',100);if(text)details.push(title+'：'+text);}
     for(const component of (Array.isArray(plan.components)?plan.components:[]).slice(0,30)) {
       if(!component || typeof component!=='object')continue;
       const text=publicText(component.name,'',100),version=publicText(component.version,'',80);
-      if(text){const item=document.createElement('li');item.textContent=text+(version?' · '+version:'');list.append(item);}
+      if(text)details.push(text+(version?' · '+version:''));
     }
-    const warnings=$('gateway-warnings');warnings.replaceChildren();
+    renderSection('gateway-plan',details,text=>{const item=document.createElement('li');item.textContent=text;return item;});
+    const warningTexts=[];
     for(const warning of (Array.isArray(plan.warnings)?plan.warnings:[]).slice(0,20)) {
-      const text=publicText(warning,'此组件需进一步兼容性检查。',350);if(text){const item=document.createElement('li');item.textContent=text;warnings.append(item);}
+      const text=publicText(warning,'此组件需进一步兼容性检查。',350);if(text)warningTexts.push(text);
     }
+    renderSection('gateway-warnings',warningTexts,text=>{const item=document.createElement('li');item.textContent=text;return item;});
     const verified=data.runtime_verified===true;
     $('gateway-validation').hidden=!['prepared','enabled','running'].includes(data.status) || verified;
     const worlds=Array.isArray(data.worlds)?data.worlds:[];
-    $('gateway-worlds-empty').hidden=worlds.length>0;$('gateway-world-list').replaceChildren();
+    $('gateway-worlds-empty').hidden=worlds.length>0;
     const states={stopped:'未启动',starting:'正在启动',running:'运行中',stopping:'正在保存',failed:'启动未完成',unprepared:'等待准备'};
+    const worldRows=[];
     for(const world of worlds.slice(0,256)) {
       if(!world || !Number.isInteger(world.number) || world.number<1 || String(world.id)!==String(world.number))continue;
-      const row=document.createElement('div'),title=document.createElement('strong'),state=document.createElement('span');
-      row.className='gateway-world-row';title.textContent='存档 #'+world.number+' · '+String(world.name||'未命名存档').slice(0,160);
       const count=Number.isInteger(world.players)&&world.players>=0?world.players:Array.isArray(world.players)?world.players.length:null;
-      state.textContent=(states[world.state]||'状态待确认')+(count===null?'':' · '+count+' 人');
-      row.append(title,state);$('gateway-world-list').append(row);
+      worldRows.push(['存档 #'+world.number+' · '+String(world.name||'未命名存档').slice(0,160),
+        (states[world.state]||'状态待确认')+(count===null?'':' · '+count+' 人')]);
     }
+    renderSection('gateway-world-list',worldRows,([name,status])=>{
+      const row=document.createElement('div'),title=document.createElement('strong'),state=document.createElement('span');
+      row.className='gateway-world-row';title.textContent=name;state.textContent=status;row.append(title,state);return row;
+    });
+    rendered=true;
     observeCurrentTask(data);updateControls();if(wasBusy!==busy())hooks.onBusyChange();
   }
   async function refresh() {
-    if(!authenticated || !dialog.open || !selected || loading || mutation || !hooks.request)return;
+    if(!authenticated || !dialog.open || !selected || reading || mutation || !hooks.request)return;
     clearTimer();const version=generation,id=selected,requestVersion=++loadVersion;
-    loading=true;updateControls();
+    reading=true;loading=!rendered;updateControls();
     try {
       const data=await hooks.request('/api/servers/'+id+'/gateway');
       if(!active(version,id) || requestVersion!==loadVersion)return;
@@ -142,7 +165,7 @@
       const wasBusy=busy();snapshot=null;updateControls();if(wasBusy!==busy())hooks.onBusyChange();
       if(error.status===401){hooks.onUnauthorized();close();}else say(error.message||'入口状态读取失败，将继续检查。','error','gateway-read:'+id);
     }finally{
-      if(active(version,id) && requestVersion===loadVersion){loading=false;updateControls();schedule();}
+      if(active(version,id) && requestVersion===loadVersion){reading=false;loading=false;updateControls();schedule();}
     }
   }
   function confirmation(name) {
@@ -155,6 +178,8 @@
   async function perform(name) {
     if(!allowed(name))return;
     const prompt=confirmation(name);if(prompt && !window.confirm(prompt))return;
+    // A user action supersedes any silent read already in flight.
+    loadVersion++;reading=false;loading=false;
     const version=generation,id=selected;mutation=true;action=name;
     if(name==='check' || name==='prepare'){
       currentTask={name,accepted:false};
