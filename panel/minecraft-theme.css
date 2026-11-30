@@ -1,0 +1,70 @@
+/* Local block theme, inspired by Minecraft.net's stone surfaces and green actions.
+   Loaded after feature styles; no remote fonts, images or game assets. */
+:root{--mc-green:#3c8527;--mc-green-dark:#28591b;--mc-stone:#e9e7df;--mc-paper:#faf9f5;--mc-ink:#252820;--mc-muted:#586052;--mc-border:#9c9f91;--mc-coal:#242622;--mc-dirt:#806142;font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;color:var(--mc-ink);background:var(--mc-stone);color-scheme:light}
+body{background:linear-gradient(90deg,#ffffff16 1px,transparent 1px),linear-gradient(#00000003 1px,transparent 1px),var(--mc-stone);background-size:32px 32px;line-height:1.5}
+button,input,select,textarea,article,dialog,pre,.client-download,.github-link,.user-avatar,.user-admin,.user-devices-panel,.import-diagnosis,.loading-card,.notice-banner,.shutdown-toast,#login,#log-viewer,#gateway-address-section,#gateway-validation,#world-state{border-radius:0!important}
+main{max-width:1180px;padding:28px 28px 18px;gap:0}
+main>header{position:relative;isolation:isolate;min-width:0;padding:22px 24px;margin-bottom:24px;color:#fff;background:var(--mc-coal);border-bottom:5px solid #3c8527;box-shadow:0 3px 0 #151713}
+main>header::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(90deg,#ffffff04 2px,transparent 2px),linear-gradient(#0002 2px,transparent 2px);background-size:48px 32px}
+main>header h1{font-size:34px;font-weight:850;letter-spacing:0;margin:3px 0 6px;line-height:1.25;text-shadow:2px 2px #0008}
+main>header .eyebrow{font-size:11px;font-weight:800;letter-spacing:3px;color:#a3d98f;margin:0}
+main>header p,main>header .account-controls p{color:#e3e7dd}
+h2,h3{font-weight:750;letter-spacing:0}h2{color:var(--mc-ink)}
+button{background:var(--mc-green);color:#fff;border:2px solid #25351d;border-bottom-width:4px;box-shadow:inset 0 2px #ffffff30,inset -2px 0 #00000016;font-weight:650;line-height:1.4;min-height:40px;transition:background-color .12s,transform .08s;overflow-wrap:anywhere}
+button:hover:enabled{background:#326f21}button:active:enabled{transform:translateY(2px);border-bottom-width:2px;margin-bottom:2px;box-shadow:inset 0 2px #0002}
+button:disabled{background:#d7d9d0;color:#606655;border-color:#a5a99a;box-shadow:inset 0 2px #ffffff45;opacity:1}
+button.secondary,#logout{background:#e5e5de;color:#292e24;border-color:#787e6f;box-shadow:inset 0 2px #fff,inset -2px 0 #0000000b}
+button.secondary:hover:enabled,#logout:hover:enabled{background:#d7dbce}
+button.shutdown-button,button.server-delete-button,.world-row-actions button.world-delete,#gateway-remove,#admin-maintenance-toggle[data-enabled="false"]:enabled{background:#a92e2e;color:#fff;border-color:#652020;box-shadow:inset 0 2px #ffffff26,inset -2px 0 #0002}
+button.shutdown-button:hover:enabled,button.server-delete-button:hover:enabled,.world-row-actions button.world-delete:hover:enabled,#gateway-remove:hover:enabled,#admin-maintenance-toggle[data-enabled="false"]:enabled:hover{background:#852323}
+button.shutdown-button:disabled,button.server-delete-button:disabled,.world-row-actions button.world-delete:disabled,#gateway-remove:disabled{background:#d8b9b4;color:#5c3530;border-color:#b28a83;box-shadow:none}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible,pre:focus-visible{outline:3px solid #145dad!important;outline-offset:3px}
+input,select,textarea{color:var(--mc-ink);background:#fff;border:2px solid #969c8d;box-shadow:inset 2px 2px #0000000b;max-width:100%;min-width:0;accent-color:var(--mc-green)}
+input[type=checkbox]{box-shadow:none;accent-color:var(--mc-green)}input::placeholder{color:#686e60}
+input[type=file]::file-selector-button{font:inherit;border:1px solid #7c8272;background:#e3e6db;color:#2a3024;padding:6px 9px;margin-right:10px}
+#login,article,#log-viewer,.user-admin{background:var(--mc-paper);border:2px solid var(--mc-border);box-shadow:3px 3px 0 #33382b19,inset 0 2px #fff}
+section#login{position:relative;border:2px solid var(--mc-border);border-top:5px solid var(--mc-green);box-shadow:3px 3px 0 #33382b19,inset 0 2px #98734a22}
+.hint,.port,.state,#status-updated,#log-info,.world-help,.world-meta,.world-action-help,.gateway-help,#gateway-reason,#gateway-loading,#gateway-progress-label,.import-help,.import-intro,.admin-help,#admin-loading,#password-help,.device-fields dt,#users-info{color:var(--mc-muted)}
+.state.running{color:#28621c;font-weight:650}.state.blocked{color:#855b12}
+#cards{gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+#cards>article{position:relative;min-width:0;padding:22px;border-top:5px solid #7a856a}
+#cards>article h2{font-size:21px;line-height:1.4;overflow-wrap:anywhere;margin-bottom:12px}
+.card-actions{gap:10px}.card-actions button,.card-actions .client-download{min-height:43px}
+.client-download{border:2px solid #69765c;background:#f6f8ef;color:#2d5f20;box-shadow:inset 0 2px #fff;font-weight:600}
+.client-download:hover{background:#e4eed9}.client-download[aria-disabled=true]{color:#6a705f;background:#eceee5;border-color:#b7bcae}
+.user-choice{border:2px solid #a1aa94;background:#eef0e6;color:#2b3224;box-shadow:inset 0 2px #fff,inset 0 -2px #d2d8c6;font-weight:550}
+.user-choice:hover:enabled{background:#e0e9d4}.user-avatar{background:#4d7831;border:2px solid #2c491d;color:#fff;box-shadow:inset 2px 2px #ffffff25,inset -2px -2px #0002;font-weight:750}
+.user-admin{padding:22px}.user-admin summary{font-weight:750}.admin-user-row{border-color:#c5cabc;gap:12px}.user-role-controls{flex-wrap:wrap;min-width:0}.user-role-controls select{border:2px solid #969c8d}
+.user-devices-panel{background:#eeefe6;border:2px solid #bdc4b0}.device-record{border-color:#bdc4b0}.device-fields dd{color:#30352a}
+dialog#world-dialog,dialog#gateway-dialog,dialog#import-dialog,dialog#password-dialog,dialog#admin-dialog,dialog#safety-policy{border:3px solid #555d49;border-top:6px solid #3c8527;background:var(--mc-paper);color:var(--mc-ink);box-shadow:6px 6px 0 #0005,inset 2px 2px #fff;max-width:calc(100vw - 24px);max-height:calc(100dvh - 28px);min-width:0}
+dialog::backdrop{background:#141b17b8}
+.world-header,.gateway-header,.import-dialog-header,.admin-header{padding-bottom:14px;border-bottom:2px solid #cbd0c0}
+#gateway-address-section,#world-state{background:#e9eedf;border:1px solid #c5cdb7}
+#gateway-validation{background:#fbf2d9;border-color:#ccb56d;color:#665014}
+.world-card{box-shadow:none;background:transparent;border-color:#c4cbb8}.world-card.is-current{background:#e9f0df;border-left-color:var(--mc-green)}
+.gateway-world-row,#gateway-admin-actions,#world-form,.import-detail{border-color:#c4cbb8}
+.import-diagnosis{background:#eceee5;border:2px solid #b4bda6}
+#gateway-status[data-state=failed],#gateway-status[data-state=blocked],#gateway-reason[data-state=failed],#gateway-reason[data-state=blocked]{color:#a92e2e}
+.import-name-note.is-invalid{color:#c62828}
+#log-text,#import-log{background:#1c211b;color:#e8eedf;border:2px solid #515d46;box-shadow:inset 3px 3px #0004;font-family:Consolas,"Microsoft YaHei",monospace;font-size:13px;line-height:1.75}
+progress{accent-color:var(--mc-green);border-radius:0}
+.notice-banner,.shutdown-toast{border:2px solid #5c784c;border-left-width:6px;background:#ecf4e4;color:#21461a;box-shadow:4px 4px 0 #0003}
+.notice-banner[data-kind=error]{border-color:#a92e2e;background:#fff0ed;color:#7b2828}.notice-banner[data-kind=warning]{border-color:#9b7522;background:#fff5da;color:#62480e}
+.page-loading{background:var(--mc-stone)}.loading-card{border:2px solid #7d876f;box-shadow:5px 5px 0 #0002;background:var(--mc-paper)}
+.loading-spinner{width:30px;height:30px;border:4px solid #c0c9b5;border-top-color:var(--mc-green);border-right-color:var(--mc-green);border-radius:0!important;animation-timing-function:steps(4,end)}
+footer{border-top:1px solid #30332b;color:#454d3b;padding-top:14px;margin-top:auto}
+.github-link{background:#262a23;border:2px solid #151a12;box-shadow:inset 0 2px #ffffff24;color:#fff}.github-link:hover{background:#151a12}
+#maintenance-view{background:var(--mc-paper);border:3px solid #555d49;border-top:8px solid var(--mc-green);box-shadow:5px 5px 0 #0003}
+.maintenance-links a{color:#2c5b1e;font-weight:650;text-underline-offset:4px}
+main:has(#login:not([hidden])){max-width:780px;padding:18px 24px 14px;gap:16px}
+main:has(#login:not([hidden]))>header{width:100%;margin-top:auto;padding:18px 24px;margin-bottom:0;justify-content:center;text-align:center;min-height:0}
+main:has(#login:not([hidden]))>header h1{font-size:30px}
+main:has(#login:not([hidden])) #login{max-width:500px;padding:20px 22px}
+main:has(#login:not([hidden])) .user-list{gap:9px;margin:14px 0}
+main:has(#login:not([hidden])) .user-choice{min-height:52px;padding:8px 10px}
+main:has(#login:not([hidden])) .user-avatar{width:30px;height:30px;font-size:16px}
+main:has(#login:not([hidden])) footer{margin-top:auto;gap:8px 14px;padding-top:12px}
+@media(max-width:700px){main{padding:18px 16px 14px}main>header{padding:18px 16px;gap:16px;align-items:flex-start}main>header h1{font-size:28px}.account-controls{gap:8px;flex-wrap:wrap;max-width:45%;justify-content:flex-end}.account-controls button{font-size:12px;padding:7px 9px;min-height:35px}.account-controls p{font-size:12px;overflow-wrap:anywhere}.status-toolbar{gap:10px}.status-toolbar button{font-size:13px}#cards>article{padding:20px}.user-admin{padding:18px}.admin-user-row{gap:10px}.user-role-controls{flex:1 1 100%}.admin-user-row>button{flex:1 1 auto}.user-role-controls select{flex:1;min-width:0}.user-role-controls button{flex:0 0 auto}.user-devices-panel{min-width:0}dialog#world-dialog,dialog#gateway-dialog,dialog#import-dialog,dialog#password-dialog,dialog#admin-dialog{padding:18px;max-width:calc(100vw - 20px)}.gateway-header,.world-header,.import-dialog-header,.admin-header{gap:10px}dialog h2{min-width:0;overflow-wrap:anywhere}.password-actions{flex-wrap:wrap}.notice-banner{font-size:13px;padding:11px 13px}.import-fields input[type=file]{font-size:12px}#log-text,#import-log{font-size:12px}}
+@media(max-width:420px){main:has(#login:not([hidden])){padding:12px;gap:12px}main:has(#login:not([hidden]))>header{padding:13px 12px}main:has(#login:not([hidden]))>header h1{font-size:25px}main:has(#login:not([hidden]))>header p{font-size:12px}main:has(#login:not([hidden])) #login{padding:15px 13px}main:has(#login:not([hidden])) .user-list{gap:8px;margin:11px 0}main:has(#login:not([hidden])) .user-choice{padding:7px;gap:7px;min-height:48px}main:has(#login:not([hidden])) .user-choice-name{font-size:13px}main:has(#login:not([hidden])) .user-avatar{width:26px;height:26px;font-size:14px}main:has(#login:not([hidden])) footer{font-size:11px;gap:7px;padding-top:10px}.github-link{font-size:12px}.world-card{grid-template-columns:minmax(0,1fr) 90px}.user-role-controls{gap:6px}}
+@media(max-height:650px){main:has(#login:not([hidden])){padding-top:10px;padding-bottom:10px;gap:10px}main:has(#login:not([hidden]))>header{padding-top:10px;padding-bottom:10px}main:has(#login:not([hidden])) #login{padding-top:13px;padding-bottom:13px}main:has(#login:not([hidden])) .user-list{margin:9px 0;gap:7px}main:has(#login:not([hidden])) .user-choice{min-height:44px;padding-top:6px;padding-bottom:6px}main:has(#login:not([hidden])) .user-refresh{min-height:32px}}
+@media(prefers-reduced-motion:reduce){button{transition:none}.loading-spinner{animation:none}}

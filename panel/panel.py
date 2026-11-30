@@ -32,6 +32,7 @@ from world_store import WorldStore, WorldError
 from world_management import WorldManagement
 from gateway_manager import GatewayManager
 from gateway_security import GatewayError
+from maintenance import MaintenanceStore, MaintenanceError, maintenance_page
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -515,6 +516,7 @@ class Application:
     def __init__(self, config, manager):
         self.config, self.manager = config, manager
         self.sessions = {}
+        self.maintenance=MaintenanceStore(manager.state_path.parent/'maintenance.json')
         self.users = UserStore(config.get('users_path', BASE/'users.json')) if config.get('users_required') or config.get('users_path') else None
         if self.users:
             # Invalid or missing account data must prevent an insecure fallback.
@@ -545,6 +547,9 @@ class Application:
                        '/worlds.css': ('text/css; charset=utf-8', (BASE / 'worlds.css').read_bytes()),
                        '/gateways.js': ('text/javascript; charset=utf-8', (BASE / 'gateways.js').read_bytes()),
                        '/gateways.css': ('text/css; charset=utf-8', (BASE / 'gateways.css').read_bytes())}
+        self.assets['/admin']=self.assets['/']
+        for name,kind in (('admin.js','text/javascript'),('admin.css','text/css'),('minecraft-theme.css','text/css')):
+            self.assets['/'+name]=(kind+'; charset=utf-8',(BASE/name).read_bytes())
 
     @property
     def imports(self):
@@ -604,10 +609,18 @@ class Application:
                 self.sessions[token] = session
             return session
 
-    def login(self, ip, password, username=None, device=None, user_agent='', remember=False):
+    def login(self, ip, password, username=None, device=None, user_agent='', remember=False, *, admin_only=False):
         with self.lock:
             now = time.time()
             user = None
+            maintaining=self.maintenance.snapshot()['enabled']
+            if maintaining or admin_only:
+                names=set()
+                if self.users:
+                    with self.users.lock:
+                        names={u['username'].lower() for u in self.users.public_list(admin=True) if u['role']=='admin'}
+                if not isinstance(username,str) or username.lower() not in names:
+                    return (503 if maintaining else 403),None,None
             if self.users:
                 with self.users.lock:
                     user = self.users.authenticate(username, password)
@@ -620,6 +633,10 @@ class Application:
                 valid = hmac.compare_digest(expected, actual)
             if not valid:
                 return 401, None, None
+            if admin_only and (not user or user['role']!='admin'):
+                return (503 if self.maintenance.snapshot()['enabled'] else 403),None,None
+            if self.maintenance.snapshot()['enabled'] and (not user or user['role']!='admin'):
+                return 503,None,None
             self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
             if len(self.sessions) >= 100:
                 return 503, None, None
@@ -660,7 +677,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Only status codes, never paths, bodies, headers, cookies, or passwords.
         return
 
-    def respond(self, code, payload, content_type='application/json; charset=utf-8', cookie=None):
+    def respond(self, code, payload, content_type='application/json; charset=utf-8', cookie=None, *, headers=None, csp=None):
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', content_type)
@@ -669,7 +686,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header('Content-Security-Policy', csp or "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for name,value in (headers or {}).items():self.send_header(name,value)
         if cookie:
             self.send_header('Set-Cookie', cookie)
         self.end_headers()
@@ -692,14 +710,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.guard():
             return
+        if self.path=='/api/maintenance':return self.respond(200,self.app.maintenance.snapshot())
+        if self._maintenance_gate():return
         if self.path in self.app.assets:
             kind, data = self.app.assets[self.path]
             return self.respond(200, data, kind)
-        if self.path == '/api/session':
+        if self.path in {'/api/session','/api/admin/session'}:
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
-            if not session:
+            if not session or self.path=='/api/admin/session' and session.get('user',{}).get('role')!='admin':
                 return self.respond(401, {'error':'请先登录'})
             return self.respond(200, {'csrf':session['csrf'],'user':session.get('user')})
+        if self.path=='/api/admin/accounts':
+            accounts=self.app.users.public_list(admin=True) if self.app.users else []
+            return self.respond(200,{'users':[{k:u[k] for k in ('id','username')} for u in accounts if u['role']=='admin']})
+        if self.path=='/api/admin/maintenance':
+            session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
+            if not session:return self.respond(401,{'error':'请先登录'})
+            if session.get('user',{}).get('role')!='admin':return self.respond(403,{'error':'只有管理员可以管理网站'})
+            return self.respond(200,dict(self.app.maintenance.snapshot(),is_admin=True))
         if self.path == '/api/users/devices':
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session:
@@ -784,9 +812,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def _maintenance_reply(self, *, html=False):
+        state=self.app.maintenance.snapshot()
+        headers={'Retry-After':str(state['retry_after'])}
+        if html:
+            return self.respond(503,maintenance_page(),'text/html; charset=utf-8',headers=headers,
+                csp="default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        return self.respond(503,{'code':'maintenance','error':state['message'],'retry_after':state['retry_after']},headers=headers)
+
+    def _maintenance_gate(self, *, post=False):
+        if not self.app.maintenance.snapshot()['enabled']:return False
+        if post:
+            if self.path in {'/api/login','/api/admin/login','/api/logout'}:return False
+            if re.fullmatch(r'/api/gateway-control/[a-z0-9-]{1,40}/(catalog|ensure|authorize|heartbeat)',self.path):return False
+        elif ((self.path in self.app.assets and self.path!='/') or
+              self.path in {'/api/admin/session','/api/admin/accounts'}):return False
+        session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
+        if session and session.get('user',{}).get('role')=='admin':return False
+        self._maintenance_reply(html=not self.path.startswith('/api/'))
+        return True
+
     def do_POST(self):
         if not self.guard(post=True):
             return
+        if self._maintenance_gate(post=True):return
         control_match=re.fullmatch(r'/api/gateway-control/([a-z0-9-]{1,40})/(catalog|ensure|authorize|heartbeat)',self.path)
         if control_match:
             try:
@@ -847,7 +896,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError()
         except (ValueError, OSError):
             return self.respond(400, {'error': '请求格式不正确'})
-        if self.path == '/api/login':
+        if self.path in {'/api/login','/api/admin/login'}:
             expected_fields = {'username', 'password'} if self.app.users else {'password'}
             if (not expected_fields <= set(payload) or set(payload)-expected_fields-{'device','remember'} or
                     type(payload.get('remember',False)) is not bool or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
@@ -857,7 +906,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(device, dict) or set(device)-{'platform','language','timezone','screen_width','screen_height','color_depth','hardware_concurrency','device_memory','max_touch_points'}:
                 return self.respond(400, {'error': '设备信息格式不正确'})
             try:
-                code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''), payload.get('remember',False))
+                arguments=(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''), payload.get('remember',False))
+                code, token, csrf = (self.app.login(*arguments,admin_only=True) if self.path=='/api/admin/login' else self.app.login(*arguments))
             except DeviceBoundError:
                 return self.respond(403, {'code':'device_bound','error':'此设备已绑定其他账号，无法登录；Admin 和 EdwardMu 不受此限制。'})
             except DeviceLimitError:
@@ -867,6 +917,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError, OSError):
                 return self.respond(503, {'error':'登录或设备记录暂时无法安全读取或保存，请联系管理员。'})
             if code != 200:
+                if code==503 and self.app.maintenance.snapshot()['enabled']:return self._maintenance_reply()
+                if code==403:return self.respond(403,{'error':'只有管理员可以登录后台'})
                 return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '用户名或密码不正确'})
             age = '; Max-Age=2592000' if payload.get('remember') else ''
             return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/{age}; Secure; HttpOnly; SameSite=Strict')
@@ -875,6 +927,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        if self.path=='/api/admin/maintenance':
+            if not self.app.users:return self.respond(403,{'error':'只有管理员可以管理网站'})
+            if set(payload)!={'enabled'} or type(payload.get('enabled')) is not bool:
+                return self.respond(400,{'error':'维护设置格式不正确'})
+            try:
+                with self.app.users.lock,self.app.action_lock:
+                    actor=self.app.users.get(session['user_id'])
+                    if not actor or actor['role']!='admin':return self.respond(403,{'error':'只有管理员可以管理网站'})
+                    self.app.maintenance.snapshot()
+                    result=self.app.maintenance.set_enabled(payload['enabled'])
+                return self.respond(200,dict(result,is_admin=True,message='维护模式已开启' if result['enabled'] else '维护模式已关闭'))
+            except (MaintenanceError,OSError):
+                LOG.exception('Website maintenance setting could not be saved')
+                return self.respond(503,{'error':'维护设置未能安全保存，请刷新后重试'})
         gateway_action=re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/gateway/(check|prepare|enable|disable|remove)',self.path)
         if gateway_action:
             if not self.app.users:return self.respond(403,{'error':'只有管理员可以管理存档入口'})

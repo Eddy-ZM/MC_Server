@@ -1,0 +1,10 @@
+#admin-dialog{box-sizing:border-box;width:min(620px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100dvh - 32px);overflow:auto;border:3px solid #40392c;border-radius:0;padding:26px;background:#f0eee3;color:#2e3325;overscroll-behavior:contain;box-shadow:6px 6px 0 #0006,inset 3px 3px 0 #fff8}
+#admin-dialog::backdrop{background:#0006}
+.admin-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px}.admin-header h2{margin:0;font-size:22px}.admin-header button{flex:0 0 auto}
+.admin-maintenance{border-top:3px solid #9a8b70;padding-top:16px}.admin-maintenance h3{margin:0 0 12px;font-size:18px}
+.admin-help,#admin-loading{font-size:14px;line-height:1.8;color:#61705e;overflow-wrap:anywhere}
+#admin-maintenance-status{font-size:16px;font-weight:600;line-height:1.7;color:#2e6045}#admin-maintenance-status[data-enabled="true"]{color:#a92e2e}
+.admin-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;margin-top:22px}.admin-actions button,.admin-header button{font-size:14px;padding:9px 14px;border-radius:0;border:2px solid #40392c;box-shadow:inset 2px 2px 0 #fff5,inset -2px -2px 0 #0003}
+#admin-maintenance-toggle[data-enabled="false"]:enabled{background:#a92e2e;color:#fff}#admin-maintenance-toggle[data-enabled="false"]:enabled:hover{background:#852323}
+#maintenance-view{box-sizing:border-box;width:min(640px,calc(100vw - 32px));margin:12vh auto 40px;padding:32px;border:3px solid #40392c;border-top:8px solid #58823a;border-radius:0;background:#f0eee3;color:#2e3325;box-shadow:6px 6px 0 #0004}#maintenance-view h1{font-size:28px;margin:12px 0}.maintenance-code{color:#a92e2e;font-weight:600}.maintenance-message{font-size:16px;line-height:1.9;overflow-wrap:anywhere}.maintenance-links{display:flex;gap:22px;flex-wrap:wrap;margin-top:24px}
+@media(max-width:600px){#admin-dialog{width:calc(100vw - 20px);max-width:calc(100vw - 20px);max-height:calc(100dvh - 20px);padding:20px}.admin-header h2{font-size:20px}.admin-actions button{flex:1 1 120px}#maintenance-view{padding:24px;margin-top:8vh}#maintenance-view h1{font-size:24px}}

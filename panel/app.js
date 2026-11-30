@@ -1,5 +1,6 @@
 'use strict';
 let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
+let maintenanceActive = false;
 let shutdownBusy = false;
 let serverDeleteBusy = false, deletingServerId = null;
 function worldBusy() { return Boolean(window.WorldPanel && window.WorldPanel.isBusy()); }
@@ -33,6 +34,7 @@ function clearInlineNotices() {
   }
 }
 function message(text, duration = 0, options = {}) {
+  if (maintenanceActive) return;
   clearInlineNotices();
   if (text) window.PanelNotice.show(text, options);
   else window.PanelNotice.clear();
@@ -76,7 +78,27 @@ function deviceInformation() {
   return device;
 }
 
+function maintenanceFailure() {
+  const error = new Error('网站已收到你的请求，但正在进行日常维护，请稍后再试。');
+  error.status = 503; error.code = 'maintenance'; return error;
+}
+
+function handleMaintenance(error) {
+  if (error.code !== 'maintenance') return;
+  if (maintenanceActive) return;
+  maintenanceActive = true; sessionRestoreVersion++; loggedIn(false);
+  $('page-content').hidden = true; $('maintenance-view').hidden = false;
+  $('maintenance-message').textContent = maintenanceFailure().message;
+  if (window.location && typeof window.location.replace === 'function') window.location.replace('/');
+}
+
 async function request(path, body, timeoutMs = 10000) {
+  if (maintenanceActive) throw maintenanceFailure();
+  if (window.location && window.location.pathname === '/admin') {
+    if (path === '/api/session') path = '/api/admin/session';
+    else if (path === '/api/login') path = '/api/admin/login';
+    else if (path === '/api/users' && !authenticated) path = '/api/admin/accounts';
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const options = {cache: 'no-store', credentials: 'same-origin', signal: controller.signal};
@@ -84,7 +106,7 @@ async function request(path, body, timeoutMs = 10000) {
   try {
     const response = await fetch(path, options);
     const data = await response.json();
-    if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; error.code = data.code; throw error; }
+    if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; error.code = data.code; handleMaintenance(error); throw error; }
     return data;
   } catch (error) {
     if (controller.signal.aborted) { const failure = new Error('连接超时，请检查 Tailscale 连接。'); failure.timeout = true; throw failure; }
@@ -135,6 +157,7 @@ function loggedIn(active, user) {
   }
   if (window.WorldPanel) window.WorldPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   if (window.GatewayPanel) window.GatewayPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
+  if (window.AdminPanel) window.AdminPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   updateButtons();
 }
 
@@ -745,5 +768,10 @@ if (window.GatewayPanel) window.GatewayPanel.configure({
   onUnauthorized:() => loggedIn(false),
   refreshStatus:() => refreshStatus(true),
   isBlocked:() => launchBusy || shutdownBusy || serverDeleteBusy || worldBusy()
+});
+if (window.AdminPanel) window.AdminPanel.configure({
+  request,
+  onUnauthorized:() => loggedIn(false),
+  refreshSession:() => refreshStatus(true)
 });
 void restoreSession(false);

@@ -9,6 +9,7 @@ remembered-sessions.json
 worker-config.json
 state.json
 shutdowns.json
+maintenance.json
 server-delete-pending.json
 gateway-state/
 gateway-removal.json
