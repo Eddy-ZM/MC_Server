@@ -7,11 +7,12 @@
   const namePattern = /^(.+?)[\s_+\-]*v?\d+(?:\.\d+)*(?:[-_][A-Za-z][A-Za-z0-9.]*)?[\s_+\-]*(?:NeoForge|Forge|Fabric|Quilt|Vanilla|原版)[\s_+\-]*v?\d+(?:\.\d+)+(?:[-_][A-Za-z][A-Za-z0-9.]*)?$/i;
   const nameError = '请按“整合包名 + 版本号 + 所用 Forge/Fabric 版本号”命名，或留空由网站自动命名。';
   const labels = {queued:'等待处理', uploading:'正在上传', analyzing:'正在检查', preparing:'正在准备服务端', testing:'正在开服测试', packaging:'制作 CurseForge 客户端下载', registering:'正在创建服务器', ready:'已加入服务器', failed:'检查未通过', interrupted:'处理已中断'};
-  const controllers = new Set(), notifiedReady = new Set();
+  const controllers = new Set(), writeControllers = new Set(), notifiedReady = new Set();
   let authenticated = false, csrf = '', generation = 0, polling = null;
   let opened = false, uploading = false, detailBusy = false, detailQueued = false, selected = null;
   let submitted = false, terminal = false;
   let nameChecked = false;
+  let available = true;
 
   function validProjectName(value) {
     const original = value.trim();
@@ -104,19 +105,30 @@
     $('import-diagnosis').hidden = !visible;
   }
   function stale(version) { return version !== generation || !authenticated; }
+  function importDisabled() { const error = new Error('Service Unavailable'); error.status = 503; error.code = 'import_disabled'; return error; }
   function resetUploadControls() {
-    $('import-submit').disabled = uploading;
+    $('import-open').disabled = !authenticated || !available;
+    $('import-unavailable').textContent = 'Service Unavailable';
+    $('import-unavailable').hidden = !authenticated || available;
+    $('import-submit').disabled = uploading || !available;
     $('import-close').disabled = uploading;
-    for (const id of ['import-file','import-kind','import-name','import-eula']) $(id).disabled = uploading;
+    for (const id of ['import-file','import-kind','import-name','import-eula']) $(id).disabled = uploading || !available;
+  }
+  function setAvailability(value) {
+    available = value === true;
+    if (!available) for (const controller of writeControllers) controller.abort();
+    resetUploadControls();
   }
 
   async function api(path, body, options = {}) {
     if (!authenticated) { const error = new Error('请先登录'); error.status = 401; throw error; }
+    if (body !== undefined && !available) throw importDisabled();
     const version = generation, controller = new AbortController();
     controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), options.binary ? 30000 : 10000);
     const request = {credentials:'same-origin', cache:'no-store', signal:controller.signal};
     if (body !== undefined) {
+      writeControllers.add(controller);
       request.method = 'POST';
       request.headers = {'X-CSRF-Token':csrf, 'Content-Type':options.binary ? 'application/octet-stream' : 'application/json'};
       if (options.binary) request.headers['X-Upload-Offset'] = String(options.offset);
@@ -127,16 +139,19 @@
       if (stale(version)) { const error = new Error('登录状态已变化'); error.stale = true; throw error; }
       if (!response.ok) {
         const error = new Error(publicText(data.error || data.message || '导入请求失败'));
-        error.status = response.status; error.code = data.code; throw error;
+        error.status = response.status; error.code = data.code;
+        if (error.code === 'import_disabled') setAvailability(false);
+        throw error;
       }
       return data;
     } catch (error) {
       if (controller.signal.aborted) {
+        if (!stale(version) && body !== undefined && !available) throw importDisabled();
         const aborted = new Error(stale(version) ? '操作已停止' : '请求超时，任务状态可能已更新，请刷新查看。');
         aborted.stale = stale(version); aborted.timeout = !aborted.stale; throw aborted;
       }
       throw error;
-    } finally { clearTimeout(timeout); controllers.delete(controller); }
+    } finally { clearTimeout(timeout); controllers.delete(controller); writeControllers.delete(controller); }
   }
 
   function stopPolling() {
@@ -221,7 +236,7 @@
   function resetTask() {
     generation++; stopPolling();
     for (const controller of controllers) controller.abort();
-    controllers.clear();
+    controllers.clear(); writeControllers.clear();
     detailBusy = false; detailQueued = false; selected = null; submitted = false; terminal = false;
     observedJobs.clear(); notifiedTerminal.clear(); notifiedReady.clear();
     for (const id of ['import-log','import-detail-title','import-detail-stage','import-detail-analysis','import-detail-result']) $(id).textContent = '';
@@ -236,7 +251,7 @@
     nameChecked = false; nameWarning(false);
   }
   function open() {
-    if (!authenticated) return false;
+    if (!authenticated || !available) return false;
     if (opened) return true;
     resetTask(); resetForm(); uploading = false; resetUploadControls(); window.PanelNotice.clear();
     opened = true; $('import-dialog').showModal();
@@ -256,6 +271,7 @@
   async function upload(event) {
     event.preventDefault();
     if (!authenticated || !opened || uploading) return;
+    if (!available) return say('Service Unavailable',{kind:'error'});
     const file = $('import-file').files && $('import-file').files[0], name = $('import-name').value.trim(), kind = $('import-kind').value;
     if (!file) return say('请选择整合包文件。');
     if (!/\.(zip|mrpack|7z|rar|tar|tar\.gz|tgz)$/i.test(file.name)) return say('请选择 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ 或 TGZ 文件。');
@@ -303,6 +319,7 @@
       if (stale(version) || error.stale) return;
       if (error.code === 'invalid_project_name') { nameChecked = true; nameWarning(true); }
       if (error.status === 401) setAuthenticated(false);
+      else if (error.code === 'import_disabled') { setAvailability(false); say('Service Unavailable',{kind:'error'}); }
       else say(error.message + ' 不会自动重复提交，请刷新任务确认处理状态。');
     } finally {
       if (version === generation) {
@@ -321,6 +338,7 @@
     if (!active) {
       close(true); resetTask(); resetForm(); csrf = ''; uploading = false; resetUploadControls();
     }
+    resetUploadControls();
   }
 
   $('import-form').onsubmit = upload;
@@ -338,5 +356,5 @@
   $('import-dialog').onclose = () => { if (!$('import-dialog').open && opened) close(true); };
   $('import-refresh').onclick = () => refreshDetail(true);
   document.addEventListener('visibilitychange', () => { if (authenticated && opened && selected && !terminal && !document.hidden) void refreshDetail(); });
-  window.ImportPanel = Object.freeze({setAuthenticated, open, close, setCsrf(value) { csrf = typeof value === 'string' ? value : ''; }});
+  window.ImportPanel = Object.freeze({setAuthenticated, setAvailability, open, close, setCsrf(value) { csrf = typeof value === 'string' ? value : ''; }});
 })();

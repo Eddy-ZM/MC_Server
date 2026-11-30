@@ -33,6 +33,7 @@ from world_management import WorldManagement
 from gateway_manager import GatewayManager
 from gateway_security import GatewayError
 from maintenance import MaintenanceStore, MaintenanceError, maintenance_page
+from import_policy import ImportPolicyStore, ImportPolicyError
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -517,6 +518,7 @@ class Application:
         self.config, self.manager = config, manager
         self.sessions = {}
         self.maintenance=MaintenanceStore(manager.state_path.parent/'maintenance.json')
+        self.import_policy=ImportPolicyStore(manager.state_path.parent/'import-policy.json')
         self.users = UserStore(config.get('users_path', BASE/'users.json')) if config.get('users_required') or config.get('users_path') else None
         if self.users:
             # Invalid or missing account data must prevent an insecure fallback.
@@ -569,6 +571,9 @@ class Application:
     def allowed_client(self, address):
         ip = ipaddress.ip_address(address)
         return ip.is_loopback or ip in self.network
+
+    def can_import(self,session):
+        return bool(session and session.get('user',{}).get('role')=='admin' or self.import_policy.snapshot()['enabled'])
 
     def get_session(self, cookie, address=None):
         from http.cookies import SimpleCookie, CookieError
@@ -719,7 +724,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session or self.path=='/api/admin/session' and session.get('user',{}).get('role')!='admin':
                 return self.respond(401, {'error':'请先登录'})
-            return self.respond(200, {'csrf':session['csrf'],'user':session.get('user')})
+            return self.respond(200, {'csrf':session['csrf'],'user':session.get('user'),'can_import':self.app.can_import(session)})
         if self.path=='/api/admin/accounts':
             accounts=self.app.users.public_list(admin=True) if self.app.users else []
             return self.respond(200,{'users':[{k:u[k] for k in ('id','username')} for u in accounts if u['role']=='admin']})
@@ -728,6 +733,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not session:return self.respond(401,{'error':'请先登录'})
             if session.get('user',{}).get('role')!='admin':return self.respond(403,{'error':'只有管理员可以管理网站'})
             return self.respond(200,dict(self.app.maintenance.snapshot(),is_admin=True))
+        if self.path=='/api/admin/import-policy':
+            session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
+            if not session:return self.respond(401,{'error':'请先登录'})
+            if session.get('user',{}).get('role')!='admin':return self.respond(403,{'error':'只有管理员可以管理玩家导入'})
+            return self.respond(200,dict(self.app.import_policy.snapshot(),is_admin=True))
         if self.path == '/api/users/devices':
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session:
@@ -806,7 +816,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     server['can_start']=False
                     server['can_stop']=False
                 servers.append(server)
-            return self.respond(200, {'csrf': session['csrf'], 'servers': servers, 'user': session.get('user')})
+            return self.respond(200, {'csrf': session['csrf'], 'servers': servers, 'user': session.get('user'),'can_import':self.app.can_import(session)})
         self.respond(404, {'error': '页面不存在'})
 
     def do_HEAD(self):
@@ -832,10 +842,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._maintenance_reply(html=not self.path.startswith('/api/'))
         return True
 
+    def _import_gate(self):
+        if self.path!='/api/imports' and not re.fullmatch(r'/api/imports/[a-f0-9]{32}/(upload|start)',self.path):return False
+        session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
+        if session and not self.app.can_import(session):
+            self.respond(503,{'code':'import_disabled','error':'Service Unavailable'},headers={'Retry-After':'300'})
+            return True
+        return False
+
     def do_POST(self):
         if not self.guard(post=True):
             return
         if self._maintenance_gate(post=True):return
+        if self._import_gate():return
         control_match=re.fullmatch(r'/api/gateway-control/([a-z0-9-]{1,40})/(catalog|ensure|authorize|heartbeat)',self.path)
         if control_match:
             try:
@@ -921,12 +940,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if code==403:return self.respond(403,{'error':'只有管理员可以登录后台'})
                 return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '用户名或密码不正确'})
             age = '; Max-Age=2592000' if payload.get('remember') else ''
-            return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/{age}; Secure; HttpOnly; SameSite=Strict')
+            return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user'),'can_import':self.app.can_import(self.app.sessions[token])}, cookie=f'__Host-mcstart={token}; Path=/{age}; Secure; HttpOnly; SameSite=Strict')
         session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
         if not session:
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        if self.path=='/api/admin/import-policy':
+            if not self.app.users:return self.respond(403,{'error':'只有管理员可以管理玩家导入'})
+            if set(payload)!={'enabled'} or type(payload.get('enabled')) is not bool:
+                return self.respond(400,{'error':'导入设置格式不正确'})
+            try:
+                with self.app.users.lock,self.app.action_lock:
+                    actor=self.app.users.get(session['user_id'])
+                    if not actor or actor['role']!='admin':return self.respond(403,{'error':'只有管理员可以管理玩家导入'})
+                    self.app.import_policy.snapshot()
+                    result=self.app.import_policy.set_enabled(payload['enabled'])
+                return self.respond(200,dict(result,is_admin=True,message='玩家导入已开启' if result['enabled'] else '玩家导入已关闭'))
+            except (ImportPolicyError,OSError):
+                LOG.exception('Player import setting could not be saved')
+                return self.respond(503,{'error':'导入设置未能安全保存，请刷新后重试'})
         if self.path=='/api/admin/maintenance':
             if not self.app.users:return self.respond(403,{'error':'只有管理员可以管理网站'})
             if set(payload)!={'enabled'} or type(payload.get('enabled')) is not bool:

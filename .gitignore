@@ -10,6 +10,7 @@ worker-config.json
 state.json
 shutdowns.json
 maintenance.json
+import-policy.json
 server-delete-pending.json
 gateway-state/
 gateway-removal.json

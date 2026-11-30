@@ -114,7 +114,7 @@ async function request(path, body, timeoutMs = 10000) {
   } finally { clearTimeout(timeout); }
 }
 
-function loggedIn(active, user) {
+function loggedIn(active, user, canImport) {
   const scopeChanged = authenticated !== active || Boolean(active && user && currentUser && user.id !== currentUser.id);
   if (scopeChanged) {
     window.PanelNotice.clearScope(); observedShutdowns.clear(); shownShutdownCompletions.clear();
@@ -154,6 +154,8 @@ function loggedIn(active, user) {
   if (window.ImportPanel) {
     window.ImportPanel.setCsrf(csrf);
     window.ImportPanel.setAuthenticated(active);
+    if (window.ImportPanel.setAvailability) window.ImportPanel.setAvailability(Boolean(active &&
+      ((currentUser && currentUser.role === 'admin') || canImport === undefined || canImport === true)));
   }
   if (window.WorldPanel) window.WorldPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
   if (window.GatewayPanel) window.GatewayPanel.setAuthenticated(active,active && currentUser ? currentUser.id : null,active && currentUser ? currentUser.role : null);
@@ -383,7 +385,7 @@ async function changeUserRole(user, role, controls) {
     const data = await request('/api/users/role', {id:user.id, role});
     if (version !== authVersion) return;
     if (data.user && data.user.id === currentUser.id) {
-      authVersion++; loggedIn(true, data.user);
+      authVersion++; loggedIn(true, data.user, data.user.role === 'admin' || data.can_import === true);
     }
     message('“' + user.username + '”的权限已改为' + label + '。');
     if (currentUser && currentUser.role === 'admin') await refreshUsers();
@@ -523,7 +525,7 @@ async function refreshStatus(force = false) {
   try {
     const data = await request('/api/status');
     if (version !== authVersion) return false;
-    csrf = data.csrf; loggedIn(true, data.user); renderServers(data.servers);
+    csrf = data.csrf; loggedIn(true, data.user, data.can_import); renderServers(data.servers);
     $('status-updated').textContent = '状态更新于 ' + timeLabel();
     window.PanelNotice.forget('status-error');
     return true;
@@ -568,7 +570,7 @@ async function restoreSession(foreground = true) {
         !['user', 'admin'].includes(data.user.role) || typeof data.csrf !== 'string' || !data.csrf) {
       throw new Error('登录会话信息不完整');
     }
-    csrf = data.csrf; loggedIn(true, data.user); message('');
+    csrf = data.csrf; loggedIn(true, data.user, data.can_import); message('');
     await loadServers();
   } catch (error) {
     if (!active()) return;
@@ -706,7 +708,7 @@ $('login-form').onsubmit = async event => {
   const loading = window.PageLoading, token = loading ? loading.begin('正在登录…') : null;
   const button = event.currentTarget.querySelector('button'); button.disabled = true;
   const version = ++authVersion;
-  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value, device: deviceInformation(), remember: Boolean($('remember-me').checked)}); if (version !== authVersion) return; csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
+  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value, device: deviceInformation(), remember: Boolean($('remember-me').checked)}); if (version !== authVersion) return; csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user, data.can_import); await loadServers(); }
   catch (error) {
     if (version !== authVersion) return;
     message(error.message);
