@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import os
 import subprocess
+import zipfile
 from unittest.mock import Mock, patch
 import urllib.request
 
@@ -214,6 +215,86 @@ class PrepareTests(unittest.TestCase):
         with patch.dict(prepare.os.environ,{},clear=True),self.assertRaises(PackError) as error:
             prepare.materialize_manifest(self.analysis(references=[{'project_id':1,'file_id':2}]),self.root,self.root/'destination',self.cache,self.notify)
         self.assertIn('完整客户端',str(error.exception))
+
+    def test_curseforge_bundled_mods_skip_api_even_when_a_key_is_configured(self):
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:archive.writestr('fabric.mod.json','{"id":"local","version":"1"}')
+        artifact=self.file('destination/mods/local.jar',stream.getvalue())
+        self.file('minecraftinstance.json',json.dumps({'installedAddons':[{'addonID':12,'fileNameOnDisk':'local.jar',
+            'installedFile':{'id':34,'fileName':'local.jar','hashes':[{'algo':1,'value':hashlib.sha1(artifact.read_bytes()).hexdigest()}]}}]}))
+        analysis=self.analysis(references=[{'project_id':12,'file_id':34}])
+        for key in ('','fixture-key'):
+            with self.subTest(key_present=bool(key)),patch.dict(prepare.os.environ,{'CURSEFORGE_API_KEY':key}),\
+                    patch.object(prepare,'fetch') as fetch,patch.object(prepare.urllib.request,'build_opener') as opener:
+                prepare.materialize_manifest(analysis,self.root,self.root/'destination',self.cache,self.notify)
+                fetch.assert_not_called();opener.assert_not_called()
+
+    def test_curseforge_partial_payload_downloads_only_the_missing_reference(self):
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:archive.writestr('fabric.mod.json','{"id":"local","version":"1"}')
+        first=self.file('destination/mods/first.jar',stream.getvalue())
+        other=io.BytesIO()
+        with zipfile.ZipFile(other,'w') as archive:archive.writestr('fabric.mod.json','{"id":"second","version":"2"}')
+        second=self.file('cache/second.jar',other.getvalue())
+        digest=hashlib.sha1(first.read_bytes()).hexdigest()
+        second_digest=hashlib.sha1(second.read_bytes()).hexdigest()
+        self.file('minecraftinstance.json',json.dumps({'installedAddons':[
+            {'addonID':12,'installedFile':{'id':34,'fileName':'first.jar','hashes':[{'algo':1,'value':digest}]}},
+            {'addonID':56,'installedFile':{'id':78,'fileName':'second.jar','hashes':[{'algo':1,'value':second_digest}]}}]}))
+        meta={'data':{'fileName':'second.jar','hashes':[{'algo':1,'value':second_digest}],
+                      'downloadUrl':'https://mediafilez.forgecdn.net/files/second.jar'}}
+        opener=Mock();opener.open.return_value=Response(json.dumps(meta).encode(),'https://api.curseforge.com/v1/mods/56/files/78')
+        analysis=self.analysis(references=[{'project_id':12,'file_id':34},{'project_id':56,'file_id':78}])
+        with patch.dict(prepare.os.environ,{'CURSEFORGE_API_KEY':'fixture'}),\
+                patch.object(prepare.urllib.request,'build_opener',return_value=opener),patch.object(prepare,'fetch',return_value=second) as fetch:
+            prepare.materialize_manifest(analysis,self.root,self.root/'destination',self.cache,self.notify)
+            self.assertEqual(opener.open.call_count,1);self.assertEqual(fetch.call_count,1)
+            self.assertTrue(opener.open.call_args.args[0].full_url.endswith('/mods/56/files/78'))
+        self.assertEqual((self.root/'destination/mods/second.jar').read_bytes(),second.read_bytes())
+        self.assertEqual(hashlib.sha1(first.read_bytes()).hexdigest(),digest)
+        (self.root/'destination/mods/second.jar').unlink()
+        with patch.dict(prepare.os.environ,{},clear=True),self.assertRaisesRegex(PackError,'仍有 1 项'):
+            prepare.materialize_manifest(analysis,self.root,self.root/'destination',self.cache,self.notify)
+
+    def test_prepare_curseforge_root_mods_and_overrides_are_combined_before_resolution(self):
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:archive.writestr('fabric.mod.json','{"id":"local","version":"1"}')
+        self.file('extracted/wrapper/manifest.json','{}')
+        self.file('extracted/wrapper/mods/local.jar',stream.getvalue())
+        self.file('extracted/wrapper/config/shared.cfg','root')
+        self.file('extracted/wrapper/overrides/config/shared.cfg','override')
+        runtime,plan=self.runtime()
+        analysis=self.analysis(root_relative='wrapper',content_relative='wrapper/overrides',references=[{'project_id':12,'file_id':34}])
+        with patch.object(prepare,'select_java',return_value=Path('fixture-java.exe')),\
+                patch.object(prepare,'install_official_runtime',return_value=(runtime,plan)),\
+                patch.object(prepare,'inspect_mods',return_value={'server_excluded':[],'warnings':[]}),\
+                patch.object(prepare,'fetch') as fetch:
+            prepare.prepare_pack(analysis,self.root/'extracted',self.root/'prepared',self.cache,self.notify)
+            fetch.assert_not_called()
+        self.assertEqual((self.root/'prepared/mods/local.jar').read_bytes(),stream.getvalue())
+        self.assertEqual((self.root/'prepared/config/shared.cfg').read_text(),'override')
+
+    def test_api_metadata_also_reuses_an_existing_jar_instead_of_fetching_it_again(self):
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:archive.writestr('fabric.mod.json','{"id":"local","version":"1"}')
+        local=self.file('destination/mods/local.jar',stream.getvalue())
+        self.file('minecraftinstance.json',json.dumps({'installedAddons':[{'addonID':99,
+            'installedFile':{'id':88,'fileName':'other.jar'}}]}))
+        meta={'data':{'fileName':'local.jar','hashes':[{'algo':1,'value':hashlib.sha1(local.read_bytes()).hexdigest()}],
+                      'downloadUrl':'https://mediafilez.forgecdn.net/files/local.jar'}}
+        opener=Mock();opener.open.return_value=Response(json.dumps(meta).encode(),'https://api.curseforge.com/v1/mods/12/files/34')
+        with patch.dict(prepare.os.environ,{'CURSEFORGE_API_KEY':'fixture'}),\
+                patch.object(prepare.urllib.request,'build_opener',return_value=opener),patch.object(prepare,'fetch') as fetch:
+            prepare.materialize_manifest(self.analysis(references=[{'project_id':12,'file_id':34}]),self.root,self.root/'destination',self.cache,self.notify)
+            self.assertEqual(opener.open.call_count,1);fetch.assert_not_called()
+
+    def test_existing_modrinth_file_with_matching_hash_is_reused(self):
+        artifact=self.file('destination/mods/local.jar',b'local verified data')
+        digest=hashlib.sha1(artifact.read_bytes()).hexdigest()
+        analysis=self.analysis(downloads=[{'path':'mods/local.jar','downloads':['https://cdn.modrinth.com/a.jar'],'hashes':{'sha1':digest}}])
+        with patch.object(prepare,'fetch') as fetch:
+            prepare.materialize_manifest(analysis,self.root,self.root/'destination',self.cache,self.notify)
+            fetch.assert_not_called()
 
     def test_prepare_root_content_and_trusted_runtime_ignore_uploaded_start_files(self):
         extracted=self.root/'extracted'

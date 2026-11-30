@@ -56,6 +56,43 @@ class PairedExportTests(unittest.TestCase):
         with zipfile.ZipFile(self.client()['path']) as z:
             self.assertEqual(json.loads(z.read('manifest.json'))['files'],[{'projectID':1,'fileID':2,'required':True}])
 
+    def test_bundled_curseforge_file_is_not_listed_for_duplicate_launcher_download(self):
+        jar=self.jar('mods/client.jar','client')
+        digest=hashlib.sha1(jar.read_bytes()).hexdigest()
+        self.analysis['references']=[{'project_id':1,'file_id':2},{'project_id':3,'file_id':4}]
+        self.file('minecraftinstance.json',json.dumps({'installedAddons':[
+            {'addonID':1,'installedFile':{'id':2,'fileName':'client.jar','hashes':[{'algo':1,'value':digest}]}},
+            {'addonID':3,'installedFile':{'id':4,'fileName':'missing.jar','hashes':[{'algo':1,'value':'a'*40}]}}],
+            'installPath':'private-launcher-path'}))
+        with zipfile.ZipFile(self.client()['path']) as z:
+            self.assertEqual(z.read('overrides/mods/client.jar'),jar.read_bytes())
+            self.assertEqual(json.loads(z.read('manifest.json'))['files'],[{'projectID':3,'fileID':4,'required':True}])
+            self.assertNotIn('overrides/minecraftinstance.json',z.namelist())
+
+    def test_opaque_manifest_prefers_bundled_mods_without_claiming_complete_id_coverage(self):
+        self.jar('mods/local.jar');self.analysis['references']=[{'project_id':1,'file_id':2}]
+        with patch('pack_exports.fetch') as fetch:result=self.client()
+        fetch.assert_not_called()
+        with zipfile.ZipFile(result['path']) as z:
+            self.assertEqual(json.loads(z.read('manifest.json'))['files'],[])
+            self.assertIn('overrides/mods/local.jar',z.namelist())
+        self.assertIn('无法逐项核对',''.join(result['warnings']))
+
+    def test_curseforge_export_merges_root_and_overrides_with_override_precedence(self):
+        self.file('manifest.json','{}');self.jar('mods/root.jar');self.jar('overrides/mods/extra.jar','client')
+        self.file('config/shared.cfg','root');self.file('overrides/config/shared.cfg','override')
+        self.analysis['content_relative']='overrides'
+        with zipfile.ZipFile(self.client()['path']) as z:
+            self.assertIn('overrides/mods/root.jar',z.namelist());self.assertIn('overrides/mods/extra.jar',z.namelist())
+            self.assertEqual(z.read('overrides/config/shared.cfg'),b'override')
+
+    def test_modrinth_client_reuses_local_file_after_hash_verification(self):
+        jar=self.jar('mods/local.jar')
+        self.analysis['downloads']=[{'path':'mods/local.jar','downloads':['https://cdn.modrinth.com/local.jar'],
+                                     'hashes':{'sha1':hashlib.sha1(jar.read_bytes()).hexdigest()}}]
+        with patch('pack_exports.fetch') as fetch:self.client()
+        fetch.assert_not_called()
+
     def test_server_export_is_portable_has_no_rcon_secret_world_or_pause(self):
         self.jar('mods/common.jar');self.file('server.jar',b'official-placeholder')
         self.file('server.properties','rcon.password=host-private\nonline-mode=false')

@@ -13,6 +13,7 @@ import urllib.request
 import zipfile
 
 from pack_analysis import PackError, inspect_mods, _archive_path
+from bundled_mods import content_sources, resolve_references, matches_file
 
 OFFICIAL_HOSTS = {'piston-meta.mojang.com','piston-data.mojang.com','launchermeta.mojang.com',
                   'launcher.mojang.com','libraries.minecraft.net','resources.download.minecraft.net',
@@ -260,6 +261,10 @@ def materialize_manifest(analysis,extracted,destination,cache,notify):
         urls=item.get('downloads') or ([item['url']] if item.get('url') else [])
         hashes=item.get('hashes') or {}
         if not hashes:raise PackError('模组清单中的文件缺少完整性校验信息')
+        target=Path(destination)/relative
+        if matches_file(target,hashes):
+            notify(f'使用包内已有清单文件 {relative.as_posix()}')
+            continue
         notify(f'正在获取清单文件 {index}/{len(downloads)}')
         failures=[]
         for url in urls:
@@ -272,7 +277,12 @@ def materialize_manifest(analysis,extracted,destination,cache,notify):
                 break
             except Exception as error:failures.append(type(error).__name__)
         else:raise PackError('无法获取清单中的模组文件 '+relative.name)
-    references=analysis.get('references') or []
+    files={path.relative_to(destination).as_posix():path for path in (Path(destination)/'mods').rglob('*') if path.is_file()}
+    if analysis.get('references'):notify('正在核对包内模组与 CurseForge 清单…')
+    local=resolve_references(analysis,extracted,files)
+    for warning in local['warnings']:notify(warning)
+    if local['bundled']:notify(f'已使用包内模组：{local["bundled"]} 项，无需重复下载')
+    references=local['missing']
     if references:
         key=os.environ.get('CURSEFORGE_API_KEY','')
         if not key:
@@ -281,7 +291,7 @@ def materialize_manifest(analysis,extracted,destination,cache,notify):
                 if credential.stat().st_size>4096:raise PackError('CurseForge API 配置无效')
                 key=credential.read_text('utf-8-sig').strip()
         if not key:
-            raise PackError('此客户端只含模组下载清单，暂时无法取得文件；请上传包含 mods 目录的完整客户端，或 Modrinth 导出包')
+            raise PackError(f'已检查包内模组，仍有 {len(references)} 项 CurseForge 清单文件缺失或无法核对，且主机未配置 CurseForge API；请上传包含对应 mods 和安装记录的完整客户端，或配置 API 后重试')
         opener=urllib.request.build_opener(OfficialRedirects())
         for index,item in enumerate(references,1):
             project=int(item.get('project_id',item.get('projectID',0)));file_id=int(item.get('file_id',item.get('fileID',0)))
@@ -295,6 +305,10 @@ def materialize_manifest(analysis,extracted,destination,cache,notify):
             if filename!=meta['fileName'] or not filename.lower().endswith('.jar'):raise PackError('模组清单文件名无效')
             hashes={'sha1':h['value'] for h in meta['hashes'] if h['algo']==1}
             if not hashes:raise PackError('CurseForge 模组缺少可验证的 SHA-1 校验和')
+            target=Path(destination)/'mods'/filename
+            if matches_file(target,hashes,meta.get('fileLength'),jar=True):
+                notify('使用包内已有 CurseForge 模组 '+filename)
+                continue
             notify(f'正在获取 CurseForge 模组 {index}/{len(references)}')
             artifact=fetch(meta['downloadUrl'],Path(cache)/'mod-files'/f'cf-{project}-{file_id}.jar',hashes)
             (Path(destination)/'mods').mkdir(exist_ok=True)
@@ -308,8 +322,8 @@ def prepare_pack(analysis,extracted,destination,cache,notify):
     destination=Path(destination)
     destination.mkdir(parents=True,exist_ok=False)
     shutil.copytree(runtime,destination,dirs_exist_ok=True,ignore=shutil.ignore_patterns('installer.log','trusted-runtime.json'))
-    source=Path(extracted)/safe_relative(analysis.get('content_relative') or analysis.get('root_relative') or '.',allow_root=True)
-    copy_content(source,destination)
+    for source in content_sources(analysis,extracted):
+        copy_content(source,destination)
     # Modrinth's client-overrides are deliberately ignored for server generation.
     manifest_root=Path(extracted)/safe_relative(analysis.get('root_relative') or '.',allow_root=True)
     if (manifest_root/'modrinth.index.json').is_file():

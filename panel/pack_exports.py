@@ -8,6 +8,7 @@ import shlex
 import zipfile
 from pack_analysis import PackError, inspect_mods
 from pack_prepare import CONTENT_FOLDERS, fetch, safe_relative
+from bundled_mods import content_sources, resolve_references, matches_file
 
 CLIENT_FOLDERS=set(CONTENT_FOLDERS)|{'shaderpacks','schematics','journeymap','xaero','fancymenu','essential'}
 PRIVATE_DIRS={'saves','world','worlds','logs','crash-reports','screenshots','backups','accounts','auth','cache',
@@ -92,12 +93,16 @@ def build_client_export(analysis,extracted,destination,cache,notify):
     extracted=Path(extracted).resolve(strict=True)
     root=extracted/safe_relative(analysis.get('root_relative') or '.',allow_root=True)
     source=extracted/safe_relative(analysis.get('content_relative') or analysis.get('root_relative') or '.',allow_root=True)
-    mapping=dict(content_files(source,CLIENT_FOLDERS));warnings=[]
+    mapping={};warnings=[]
+    for content in content_sources(analysis,extracted):mapping.update(dict(content_files(content,CLIENT_FOLDERS)))
     if (root/'modrinth.index.json').is_file():
         override=root/'client-overrides'
         if override.is_dir():mapping.update(dict(content_files(override,CLIENT_FOLDERS)))
+    local=resolve_references(analysis,extracted,mapping)
+    warnings.extend(local['warnings'])
+    for warning in local['warnings']:notify(warning)
     refs=[{'projectID':int(r.get('project_id',r.get('projectID',0))),
-           'fileID':int(r.get('file_id',r.get('fileID',0))),'required':bool(r.get('required',True))} for r in analysis.get('references',[])]
+           'fileID':int(r.get('file_id',r.get('fileID',0))),'required':bool(r.get('required',True))} for r in local['missing']]
     if any(r['projectID']<=0 or r['fileID']<=0 for r in refs):raise PackError('CurseForge 清单模组编号无效')
     for index,item in enumerate(analysis.get('downloads') or [],1):
         if item.get('client',(item.get('env') or {}).get('client'))=='unsupported':continue
@@ -105,6 +110,7 @@ def build_client_export(analysis,extracted,destination,cache,notify):
         if not relative.parts or relative.parts[0] not in CLIENT_FOLDERS or not allowed(relative):continue
         hashes=item.get('hashes') or {}
         if not hashes:raise PackError('客户端清单文件缺少校验和')
+        if relative.as_posix() in mapping and matches_file(mapping[relative.as_posix()],hashes):continue
         notify(f'正在准备客户端文件 {index}/{len(analysis["downloads"])}')
         errors=[]
         for url in item.get('downloads') or []:
