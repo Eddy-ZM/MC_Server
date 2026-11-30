@@ -603,7 +603,7 @@ function deviceRecord(user='player',overrides={}){
     const env = makeEnvironment(); await settle(); const before = env.calls.filter(call => call.url === '/api/status').length;
     env.events.get('visibilitychange')(); await settle();
     assert.equal(env.calls.filter(call => call.url === '/api/status').length, before + 1);
-    assert.ok(html.includes('© 2026 Ziwen Mu')); assert.ok(html.includes('不支持输入或执行指令'));
+    assert.ok(html.includes('© 2026 Minecraft Server Manage System')); assert.ok(html.includes('不支持输入或执行指令'));
     assert.ok(!/contenteditable|<textarea|id="command"/.test(html));
   });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
