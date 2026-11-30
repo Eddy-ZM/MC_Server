@@ -33,14 +33,12 @@
     clearTimeout(watchdog); watchdog = null;
   }
   function fail(text, action) {
-    failed = true; clearWatchdog(); show();
-    $('loading-spinner').hidden = true;
-    $('loading-title').textContent = '加载遇到问题';
-    $('loading-detail').textContent = text || '连接暂时不可用，请检查 Tailscale 后重试。';
+    pending.clear(); booting = false; failed = false; clearWatchdog(); hide();
+    $('loading-title').textContent = '正在加载页面…';
+    $('loading-detail').textContent = '';
     retry = typeof action === 'function' ? action : () => window.location.reload();
-    $('loading-retry').hidden = false;
-    $('loading-dismiss').hidden = false;
-    if (typeof $('loading-retry').focus === 'function') $('loading-retry').focus();
+    const callback = retry;
+    window.PanelNotice.show(text || '连接暂时不可用，请检查 Tailscale 后重试。', {kind:'error',action:callback});
   }
   function armWatchdog(milliseconds) {
     clearWatchdog();

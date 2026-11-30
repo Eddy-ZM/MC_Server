@@ -13,7 +13,7 @@
       <label class="import-consent"><input id="import-eula" type="checkbox" required><span>我接受该服务端的 <a href="https://www.minecraft.net/eula" target="_blank" rel="noopener noreferrer">Minecraft EULA</a>，并允许网站安装依赖和进行一次隔离开服测试。</span></label>
       <button id="import-submit" type="submit">上传并检查</button>
     </form>
-    <p id="import-message" class="import-message" role="status" aria-live="polite"></p>
+    <p id="import-message" hidden class="import-message" role="status" aria-live="polite"></p>
     <div id="import-upload" hidden><progress id="import-progress" max="100" value="0" aria-label="整合包上传进度"></progress><p id="import-upload-label" class="import-help"></p></div>
     <div class="import-jobs-toolbar"><h3>导入任务</h3><button id="import-refresh" type="button" class="secondary">刷新任务</button></div>
     <p id="import-empty" class="import-help">还没有导入任务。</p>

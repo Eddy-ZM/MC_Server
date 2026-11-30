@@ -36,7 +36,11 @@
       .replace(/[A-Za-z]:[\\/][^\r\n"<>]+/g, '[本机路径已隐藏]')
       .replace(/\/(?:Users|home|tmp|srv|var|opt|mnt)\/[^\s"'<>]+/g, '[本机路径已隐藏]');
   }
-  function say(value) { $('import-message').textContent = publicText(value); }
+  function say(value, options = {}) {
+    $('import-message').textContent = ''; $('import-message').hidden = true;
+    if (value) window.PanelNotice.show(publicText(value),options);
+  }
+  const observedJobs = new Set(), notifiedTerminal = new Set();
   function size(bytes) { return bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(2) + ' GB' : (bytes / 1024 ** 2).toFixed(1) + ' MB'; }
   function downloadLink(element, metadata, serverId) {
     const prefix = '/api/downloads/';
@@ -104,6 +108,13 @@
       row = {button,name,state,job}; rows.set(job.id,row);
       button.onclick = () => selectJob(job.id);
     }
+    if (['ready','failed','interrupted'].includes(job.status)) {
+      const key = job.id + ':' + job.status;
+      if (observedJobs.has(job.id) && !notifiedTerminal.has(key)) {
+        notifiedTerminal.add(key);
+        say((job.name || job.filename || '整合包') + '：' + (job.message || (job.status === 'ready' ? '服务器已创建。' : '导入未完成，请查看测试日志。')), {key:'import-terminal:' + key,kind:job.status === 'ready' ? 'success' : 'error'});
+      }
+    } else observedJobs.add(job.id);
     row.job = job; row.name.textContent = publicText(job.name || job.filename || '整合包导入');
     row.state.textContent = labels[job.stage] || labels[job.status] || '处理中';
     row.button.setAttribute('aria-current', String(selected === job.id));
@@ -118,8 +129,7 @@
     $('import-detail').hidden = false;
     $('import-detail-title').textContent = publicText(job.name || job.filename || '整合包导入');
     $('import-detail-stage').textContent = (labels[job.status] || '处理中') +
-      (job.stage && job.stage !== job.status ? ' · ' + (labels[job.stage] || publicText(job.stage)) : '') +
-      (job.message ? ' · ' + publicText(job.message) : '');
+      (job.stage && job.stage !== job.status ? ' · ' + (labels[job.stage] || publicText(job.stage)) : '');
     const analysis = job.analysis || {}, parts = [];
     if (analysis.source_format) parts.push('来源 ' + publicText(analysis.source_format));
     if (analysis.minecraft) parts.push('Minecraft ' + publicText(analysis.minecraft));
@@ -129,7 +139,7 @@
     $('import-detail-analysis').textContent = parts.join(' · ');
     const result = job.result;
     $('import-detail-result').textContent = job.status === 'ready' && result ?
-      publicText(result.name || job.name) + ' 已创建 · 游戏端口 ' + result.port + ' · RCON ' + result.rcon_port : '';
+      publicText(result.name || job.name) + ' · 游戏端口 ' + result.port + ' · RCON ' + result.rcon_port : '';
     if (job.status === 'ready' && result) {
       const clientReady = downloadLink($('import-client-download'), result.client, result.id);
       $('import-detail-downloads').hidden = false;
@@ -159,10 +169,11 @@
     try {
       const data = await api('/api/imports/' + id);
       if (stale(version) || id !== selected) return;
+      window.PanelNotice.forget('import-detail-error:' + id);
       renderJob(data.job); renderDetail(data.job);
     } catch (error) {
       if (stale(version) || id !== selected || error.stale) return;
-      if (error.status === 401) setAuthenticated(false); else say(error.message);
+      if (error.status === 401) { setAuthenticated(false); say('登录已过期，请重新登录。'); } else say(error.message,{key:'import-detail-error:' + id,kind:'error'});
     } finally {
       if (version === generation) {
         detailBusy = false;
@@ -178,6 +189,7 @@
     try {
       const data = await api('/api/imports');
       if (stale(version)) return;
+      window.PanelNotice.forget('import-list-error');
       const jobs = Array.isArray(data.jobs) ? data.jobs : [], valid = new Set();
       for (const job of jobs) { if (job && jobPattern.test(job.id || '')) { valid.add(job.id); renderJob(job); } }
       for (const [id,row] of rows) if (!valid.has(id)) { row.button.remove(); rows.delete(id); }
@@ -187,7 +199,7 @@
       else if (selected) void refreshDetail();
     } catch (error) {
       if (stale(version) || error.stale) return;
-      if (error.status === 401) setAuthenticated(false); else say(error.message);
+      if (error.status === 401) { setAuthenticated(false); say('登录已过期，请重新登录。'); } else say(error.message,{key:'import-list-error',kind:'error'});
     } finally { if (version === generation) { pollBusy = false; $('import-refresh').disabled = false; } }
   }
 
@@ -246,6 +258,7 @@
     if (active === authenticated) return;
     authenticated = active; generation++;
     $('import-panel').hidden = !active;
+    window.PanelNotice.clearScope();
     if (active) {
       polling = setInterval(() => { if (!document.hidden) void refreshJobs(); }, 3000);
       void refreshJobs();
@@ -254,7 +267,7 @@
       polling = null;
       for (const controller of controllers) controller.abort();
       controllers.clear(); csrf = ''; uploading = false; pollBusy = false; detailBusy = false; detailQueued = false; selected = null;
-      rows.clear(); notifiedReady.clear(); $('import-jobs').replaceChildren();
+      rows.clear(); notifiedReady.clear(); observedJobs.clear(); notifiedTerminal.clear(); $('import-jobs').replaceChildren();
       $('import-file').value = ''; $('import-name').value = ''; $('import-eula').checked = false;
       nameChecked = false; nameWarning(false);
       $('import-log').textContent = ''; $('import-detail-title').textContent = ''; $('import-detail-stage').textContent = '';

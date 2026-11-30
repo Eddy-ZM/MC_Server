@@ -28,7 +28,7 @@ function environment(){
   const document={hidden:false,getElementById(id){if(!elements.has(id)){const element=new Element(),tag=html.match(new RegExp('<[^>]+\\bid=["\']'+id+'["\'][^>]*>'));if(tag){const style=tag[0].match(/\bclass=["']([^"']*)["']/);if(style)element.className=style[1];for(const value of tag[0].matchAll(/\b(aria-[\w-]+)=["']([^"']*)["']/g))element.setAttribute(value[1],value[2]);}elements.set(id,element);}return elements.get(id);},createElement(tag){return new Element(tag);},addEventListener(name,callback){events.set(name,callback);}};
   env.$=id=>document.getElementById(id);env.$('import-kind').value='auto';env.$('import-panel').hidden=true;
   const window={refreshStatus(){env.readyRefreshes++;}};
-  vm.runInNewContext(source,{document,window,AbortController,console,
+  const sandbox={document,window,AbortController,console,
     setTimeout(callback,ms){const id=++counter;timers.set(id,{callback,ms});return id;},clearTimeout(id){timers.delete(id);},
     setInterval(callback,ms){const id=++counter;intervals.set(id,{callback,ms});return id;},clearInterval(id){intervals.delete(id);},
     fetch:async(url,options)=>{
@@ -39,7 +39,11 @@ function environment(){
       if(url===`/api/imports/${ID}/start`){env.job={...env.job,status:'analyzing',message:'Checking'};env.jobs=[env.job];return response({job:env.job});}
       if(url===`/api/imports/${ID}`)return response({job:env.job});
       throw new Error('Unexpected endpoint '+url);
-    }});
+    }};
+  window.setTimeout=sandbox.setTimeout;window.clearTimeout=sandbox.clearTimeout;
+  const context=vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','..','panel','notifications.js'),'utf8'),context);
+  vm.runInContext(source,context);
   env.panel=window.ImportPanel;env.events=events;
   env.login=async()=>{env.panel.setCsrf('fixture-csrf');env.panel.setAuthenticated(true);await settle();};
   env.submit=()=>env.$('import-form').onsubmit({preventDefault(){}});
@@ -60,12 +64,12 @@ function environment(){
   });
   await test('file, extension, size, project-name and EULA validation happen before upload',async()=>{
     const env=environment();await env.login();const count=env.calls.length;
-    await env.submit();assert.ok(env.$('import-message').textContent.includes('请选择'));
-    env.choose(file('Bad.exe'));await env.submit();assert.ok(env.$('import-message').textContent.includes('ZIP'));
-    env.choose(file('Large.zip',11*1024**3));await env.submit();assert.ok(env.$('import-message').textContent.includes('10 GB'));
-    env.choose();env.$('import-eula').checked=false;await env.submit();assert.ok(env.$('import-message').textContent.includes('EULA'));
+    await env.submit();assert.ok(env.$('notice-text').textContent.includes('请选择'));
+    env.choose(file('Bad.exe'));await env.submit();assert.ok(env.$('notice-text').textContent.includes('ZIP'));
+    env.choose(file('Large.zip',11*1024**3));await env.submit();assert.ok(env.$('notice-text').textContent.includes('10 GB'));
+    env.choose();env.$('import-eula').checked=false;await env.submit();assert.ok(env.$('notice-text').textContent.includes('EULA'));
     env.$('import-eula').checked=true;env.$('import-name').value='D:\\server';await env.submit();
-    assert.equal(env.calls.length,count);assert.match(env.$('import-message').textContent,/命名|格式/);
+    assert.equal(env.calls.length,count);assert.match(env.$('notice-text').textContent,/命名|格式/);
   });
   await test('common archive extensions upload through the same bounded chunk API',async()=>{
     for(const filename of ['Client.zip','Client.MRPACK','Client.7z','Client.rar','Instance.tar','Instance.tar.gz','Instance.TGZ']){
@@ -79,7 +83,7 @@ function environment(){
     for(const filename of ['Client.exe','Client.zip.exe','Client.gz','Client.rar.001']){
       const env=environment();await env.login();env.choose(file(filename,128));await env.submit();
       assert.equal(env.calls.filter(call=>call.options.method==='POST').length,0,filename);
-      assert.ok(env.$('import-message').textContent.includes('ZIP'));
+      assert.ok(env.$('notice-text').textContent.includes('ZIP'));
     }
   });
   await test('project-name hint is gray by default and first input does not turn invalid text red',async()=>{
@@ -170,13 +174,13 @@ function environment(){
   await test('failed upload is never automatically retried or started',async()=>{
     const env=environment();await env.login();env.choose();env.routes.set(`/api/imports/${ID}/upload`,()=>response({error:'Chunk rejected'},409));
     await env.submit();assert.equal(env.calls.filter(c=>c.url.endsWith('/upload')).length,1);assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,0);
-    assert.ok(env.$('import-message').textContent.includes('Chunk rejected'));assert.equal(env.$('import-submit').disabled,false);
+    assert.ok(env.$('notice-text').textContent.includes('Chunk rejected'));assert.equal(env.$('import-submit').disabled,false);
   });
   await test('timed-out start is reported as uncertain and never repeated',async()=>{
     const env=environment();await env.login();env.choose(file('Pack.zip',128));
     env.routes.set(`/api/imports/${ID}/start`,options=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('Abort')))));
     const pending=env.submit();await settle();env.fireTimer(10000);await pending;
-    assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,1);assert.ok(env.$('import-message').textContent.includes('不会自动重复提交'));
+    assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,1);assert.ok(env.$('notice-text').textContent.includes('不会自动重复提交'));
   });
   await test('logout aborts upload and clears private job logs and selected file',async()=>{
     const env=environment();await env.login();env.choose();let signal;
@@ -242,12 +246,40 @@ function environment(){
   await test('missing downloads and failed conversion show reasons without claiming client boot success',async()=>{
     const env=environment();env.job={...env.job,status:'failed',stage:'analyzing',message:'实例只有配置或模组，缺少版本信息；加密或分卷压缩包不受支持。',log_tail:'Missing loader metadata'};env.jobs=[env.job];
     await env.login();await settle();
-    assert.ok(env.$('import-detail-stage').textContent.includes('缺少版本信息'));
-    assert.ok(env.$('import-detail-stage').textContent.includes('加密或分卷'));
+    assert.ok(!env.$('import-detail-stage').textContent.includes('缺少版本信息'));
+    assert.ok(!env.$('import-detail-stage').textContent.includes('加密或分卷'));
     assert.equal(env.$('import-detail-downloads').hidden,true);
     assert.equal(env.$('import-client-download').href,undefined);
     assert.equal(env.$('import-server-download').href,undefined);
     assert.ok(env.$('import-log').textContent.includes('Missing loader metadata'));
+  });
+  await test('historical terminal jobs never replay notices after login',async()=>{
+    for(const status of ['ready','failed','interrupted']){
+      const env=environment();env.job={...env.job,status,message:'OLD RESULT'};env.jobs=[env.job];
+      await env.login();assert.equal(env.$('notice-banner').hidden,true);
+      env.panel.setAuthenticated(false);await env.login();assert.equal(env.$('notice-banner').hidden,true);
+      assert.ok(!env.$('import-detail-stage').textContent.includes('OLD RESULT'));
+    }
+  });
+  await test('observed completion shows once for three seconds and is not replayed by polling or relogin',async()=>{
+    for(const status of ['ready','failed','interrupted']){
+      const env=environment();env.job={...env.job,status:'analyzing'};env.jobs=[env.job];await env.login();
+      env.job={...env.job,status,message:'NEW RESULT'};env.jobs=[env.job];
+      await env.$('import-refresh').onclick();await settle();
+      assert.equal(env.$('notice-banner').hidden,false);assert.match(env.$('notice-text').textContent,/NEW RESULT/);
+      env.fireTimer(3000);assert.equal(env.$('notice-banner').hidden,true);
+      await env.$('import-refresh').onclick();await settle();assert.equal(env.$('notice-banner').hidden,true);
+      env.panel.setAuthenticated(false);await env.login();assert.equal(env.$('notice-banner').hidden,true);
+    }
+  });
+  await test('background failure is reported once until recovery without persistent inline errors',async()=>{
+    const env=environment();await env.login();env.routes.set('/api/imports',()=>response({error:'fixture unavailable'},503));
+    await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);
+    assert.equal(env.$('import-message').hidden,true);assert.equal(env.$('import-message').textContent,'');
+    env.fireTimer(3000);await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,true);
+    env.routes.delete('/api/imports');await env.$('import-refresh').onclick();
+    env.routes.set('/api/imports',()=>response({error:'fixture unavailable'},503));
+    await env.$('import-refresh').onclick();assert.equal(env.$('notice-banner').hidden,false);
   });
   await test('expired session hides imports and does not retain confidential logs',async()=>{
     const env=environment();await env.login();env.$('import-log').textContent='PRIVATE';env.routes.set('/api/imports',()=>response({error:'Login required'},401));

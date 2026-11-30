@@ -505,6 +505,7 @@ class Application:
         self.assets = {'/': ('text/html; charset=utf-8', (BASE / 'index.html').read_bytes()),
                        '/app.js': ('text/javascript; charset=utf-8', (BASE / 'app.js').read_bytes()),
                        '/loading.js': ('text/javascript; charset=utf-8', (BASE / 'loading.js').read_bytes()),
+                       '/notifications.js': ('text/javascript; charset=utf-8', (BASE / 'notifications.js').read_bytes()),
                        '/style.css': ('text/css; charset=utf-8', (BASE / 'style.css').read_bytes()),
                        '/imports.js': ('text/javascript; charset=utf-8', (BASE / 'imports.js').read_bytes()),
                        '/imports.css': ('text/css; charset=utf-8', (BASE / 'imports.css').read_bytes())}

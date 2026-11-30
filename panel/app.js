@@ -11,37 +11,28 @@ const deviceViews = new Map();
 let statusBusy = false, statusQueued = false, logsBusy = false, logsQueued = false;
 let selectedLog = null, logVersion = 0;
 const cards = new Map();
-const observedShutdowns = new Set(), shownSafetyWarnings = new Set();
+const observedShutdowns = new Set();
 const shownShutdownCompletions = new Set();
-let shutdownToastTimer = null;
 function clearShutdownToast() {
-  clearTimeout(shutdownToastTimer); shutdownToastTimer = null;
-  $('shutdown-toast').hidden = true; $('shutdown-toast').textContent = '';
+  window.PanelNotice.clear();
 }
-function showShutdownToast(name) {
-  clearShutdownToast();
-  $('shutdown-toast').textContent = name + '：服务器已保存并关闭';
-  $('shutdown-toast').hidden = false;
-  shutdownToastTimer = setTimeout(clearShutdownToast, 3000);
+function showShutdownToast(name, key) {
+  window.PanelNotice.show(name + '：服务器已保存并关闭', {key, kind:'success'});
 }
 const $ = id => document.getElementById(id);
-function showSafetyPolicy() {
-  $('safety-title').textContent = '服务器安全策略中心';
-  $('safety-content').textContent = '服务器正在使用，请等待玩家全部退出后关闭。';
-  const dialog = $('safety-policy');
-  if (!dialog.open) dialog.showModal();
+function showSafetyPolicy(key) {
+  window.PanelNotice.show('服务器正在使用，请等待玩家全部退出后关闭。', {title:'服务器安全策略中心', kind:'error', key});
 }
-let messageTimer = null;
-function message(text, duration = 0) {
-  clearTimeout(messageTimer);
-  messageTimer = null;
-  $('message').textContent = text;
-  if (text && duration > 0) {
-    messageTimer = setTimeout(() => {
-      $('message').textContent = '';
-      messageTimer = null;
-    }, duration);
+function clearInlineNotices() {
+  for (const id of ['message','password-message','user-admin-message']) {
+    const element = $(id);
+    if (element) { element.textContent = ''; element.hidden = true; }
   }
+}
+function message(text, duration = 0, options = {}) {
+  clearInlineNotices();
+  if (text) window.PanelNotice.show(text, options);
+  else window.PanelNotice.clear();
 }
 function timeLabel(value = Date.now()) {
   const date = new Date(value), pad = part => String(part).padStart(2, '0');
@@ -99,6 +90,10 @@ async function request(path, body) {
 }
 
 function loggedIn(active, user) {
+  const scopeChanged = authenticated !== active || Boolean(active && user && currentUser && user.id !== currentUser.id);
+  if (scopeChanged) {
+    window.PanelNotice.clearScope(); observedShutdowns.clear(); shownShutdownCompletions.clear();
+  }
   const previousAdmin = currentUser && currentUser.role === 'admin';
   const previousId = currentUser && currentUser.id;
   if (active && user) currentUser = user;
@@ -129,8 +124,7 @@ function loggedIn(active, user) {
     $('log-viewer').hidden = true; $('log-text').textContent = ''; $('log-info').textContent = '';
     $('cards').replaceChildren(); cards.clear(); $('status-updated').textContent = '';
     observedShutdowns.clear();
-    shownShutdownCompletions.clear(); clearShutdownToast();
-    if ($('safety-policy').open) $('safety-policy').close();
+    shownShutdownCompletions.clear();
   }
   if (window.ImportPanel) {
     window.ImportPanel.setCsrf(csrf);
@@ -165,13 +159,12 @@ async function changeOwnPassword(event) {
   event.preventDefault();
   if (passwordBusy || !authenticated || !currentUser || !$('password-dialog').open) return;
   const current = $('current-password').value, next = $('new-password').value, confirm = $('confirm-password').value;
-  if (!current || Array.from(current).length > 128) { $('password-message').textContent = '请填写当前密码，最多 128 个字符。'; return; }
-  if (Array.from(next).length < 8 || Array.from(next).length > 128) { $('password-message').textContent = '新密码需为 8–128 个字符。'; return; }
-  if (!validNewPassword(next)) { $('password-message').textContent = '新密码只能包含英文字母、数字和英文符号，且不能包含空格。'; return; }
-  if (next !== confirm) { $('password-message').textContent = '两次输入的新密码不一致。'; return; }
+  if (!current || Array.from(current).length > 128) { message('请填写当前密码，最多 128 个字符。'); return; }
+  if (Array.from(next).length < 8 || Array.from(next).length > 128) { message('新密码需为 8–128 个字符。'); return; }
+  if (!validNewPassword(next)) { message('新密码只能包含英文字母、数字和英文符号，且不能包含空格。'); return; }
+  if (next !== confirm) { message('两次输入的新密码不一致。'); return; }
   const version = authVersion, dialogVersion = passwordDialogVersion, userId = currentUser.id;
   passwordBusy = true; $('password-submit').disabled = true; $('change-password').disabled = true;
-  $('password-message').textContent = '正在修改密码…';
   try {
     await request('/api/account/password', {current_password:current, new_password:next, confirm_password:confirm});
     if (version !== authVersion || !authenticated || !currentUser || currentUser.id !== userId) return;
@@ -181,7 +174,7 @@ async function changeOwnPassword(event) {
     if (error.status === 401) {
       loggedIn(false); void refreshUsers(); message(error.message);
     } else if (dialogVersion === passwordDialogVersion && $('password-dialog').open) {
-      $('password-message').textContent = error.message + ' 请核实后重试。';
+      message(error.message + ' 请核实后重试。');
     }
   } finally {
     passwordBusy = false; $('password-submit').disabled = false; $('change-password').disabled = false;
@@ -246,8 +239,7 @@ async function refreshUsers() {
   } catch (error) {
     if (version !== usersVersion || auth !== authVersion) return;
     if (error.status === 401 && authenticated) loggedIn(false);
-    else if (admin) $('user-admin-message').textContent = error.message;
-    else $('users-info').textContent = error.message + ' 请点击刷新用户重试。';
+    else message(error.message + (admin ? '' : ' 请点击刷新用户重试。'));
   } finally { if (version === usersVersion) $('refresh-users').disabled = false; }
 }
 
@@ -333,11 +325,12 @@ async function showUserDevices(user, suppliedView) {
     if (error.status === 401) loggedIn(false);
     else if (error.status === 403) {
       clearDeviceViews(); $('user-admin').hidden = true;
-      $('user-admin-message').textContent = error.message; message(error.message);
+      message(error.message);
       void refreshStatus(true);
     } else {
       view.panel.replaceChildren(); const failure = document.createElement('summary');
-      failure.textContent = error.message + ' 请点击“查看设备”重试。'; view.panel.append(failure);
+      failure.textContent = '设备信息'; view.panel.append(failure);
+      message(error.message + ' 请点击“查看设备”重试。');
     }
   } finally {
     view.busy = false;
@@ -352,7 +345,7 @@ function protectedAdmin(user) {
 async function changeUserRole(user, role, controls) {
   if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
   if (!['user', 'admin'].includes(role) || role === user.role) return;
-  if (protectedAdmin(user) && role !== 'admin') { $('user-admin-message').textContent = 'Admin 账号不能降为标准用户。'; return; }
+  if (protectedAdmin(user) && role !== 'admin') { message('Admin 账号不能降为标准用户。'); return; }
   const label = role === 'admin' ? '管理员' : '标准用户';
   if (!window.confirm('确定将用户“' + user.username + '”的权限改为“' + label + '”吗？')) return;
   userActionBusy = true; const version = authVersion;
@@ -363,11 +356,11 @@ async function changeUserRole(user, role, controls) {
     if (data.user && data.user.id === currentUser.id) {
       authVersion++; loggedIn(true, data.user);
     }
-    $('user-admin-message').textContent = '“' + user.username + '”的权限已改为' + label + '。';
+    message('“' + user.username + '”的权限已改为' + label + '。');
     if (currentUser && currentUser.role === 'admin') await refreshUsers();
     else message('你的权限已改为标准用户。', 5000);
   } catch (error) {
-    if (version === authVersion) $('user-admin-message').textContent = error.message;
+    if (version === authVersion) message(error.message);
   } finally {
     userActionBusy = false;
     if (controls) { controls.role.disabled = protectedAdmin(user); controls.save.disabled = controls.role.disabled || controls.role.value === user.role; }
@@ -376,14 +369,14 @@ async function changeUserRole(user, role, controls) {
 
 async function deleteUser(user) {
   if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
-  if (user.role === 'admin' || protectedAdmin(user)) { $('user-admin-message').textContent = '管理员用户不能删除，请先将其改为标准用户；Admin 账号不能删除。'; return; }
+  if (user.role === 'admin' || protectedAdmin(user)) { message('管理员用户不能删除，请先将其改为标准用户；Admin 账号不能删除。'); return; }
   if (!window.confirm('确定删除用户“' + user.username + '”吗？')) return;
   userActionBusy = true; const version = authVersion;
   try {
     await request('/api/users/delete', {id:user.id});
     if (version !== authVersion) return;
-    $('user-admin-message').textContent = '用户已删除。'; await refreshUsers();
-  } catch (error) { if (version === authVersion) $('user-admin-message').textContent = error.message; }
+    message('用户已删除。'); await refreshUsers();
+  } catch (error) { if (version === authVersion) message(error.message); }
   finally { userActionBusy = false; }
 }
 
@@ -408,9 +401,9 @@ function refreshShutdownCountdown() {
       const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
       entry.shutdownInfo.textContent = seconds ? minutes + ':' + String(seconds % 60).padStart(2, '0') + ' 后保存并关服' : '倒计时结束，正在保存并关服';
     } else {
-      entry.shutdownInfo.textContent = plan && plan.status !== 'completed' ? plan.message : '';
+      entry.shutdownInfo.textContent = plan && plan.status === 'stopping' ? '正在保存并关服…' : '';
     }
-    entry.shutdownInfo.hidden = !plan || plan.status === 'completed';
+    entry.shutdownInfo.hidden = !plan || !['scheduled','stopping'].includes(plan.status);
   }
 }
 
@@ -436,12 +429,12 @@ function renderServers(servers) {
     entry.server = server;
     const plan = server.shutdown, planKey = plan ? server.id + ':' + plan.deadline : '';
     if (plan && ['scheduled','stopping'].includes(plan.status)) observedShutdowns.add(planKey);
-    if (plan && plan.status === 'completed' && observedShutdowns.has(planKey) && !shownShutdownCompletions.has(planKey)) {
-      shownShutdownCompletions.add(planKey); showShutdownToast(server.name);
-    }
-    if (plan && plan.status === 'cancelled' && plan.code === 'players_online' && observedShutdowns.has(planKey) && !shownSafetyWarnings.has(planKey)) {
-      shownSafetyWarnings.add(planKey);
-      showSafetyPolicy();
+    const terminalKey = planKey + ':' + (plan && plan.status);
+    if (plan && ['completed','cancelled','failed'].includes(plan.status) && observedShutdowns.has(planKey) && !shownShutdownCompletions.has(terminalKey)) {
+      shownShutdownCompletions.add(terminalKey);
+      if (plan.status === 'completed') showShutdownToast(server.name, terminalKey);
+      else if (plan.code === 'players_online') showSafetyPolicy(terminalKey);
+      else message(server.name + '：' + (plan.message || (plan.status === 'cancelled' ? '关服计划已取消。' : '关服失败，请查看服务器状态。')), 0, {key:terminalKey,kind:'error'});
     }
     entry.title.textContent = server.name; entry.status.textContent = server.label;
     entry.status.className = 'state ' + server.state; entry.port.textContent = '游戏端口 ' + server.port + ' · RCON ' + (server.rcon_port || server.port + 20);
@@ -480,11 +473,15 @@ async function refreshStatus(force = false) {
     if (version !== authVersion) return false;
     csrf = data.csrf; loggedIn(true, data.user); renderServers(data.servers);
     $('status-updated').textContent = '状态更新于 ' + timeLabel();
+    window.PanelNotice.forget('status-error');
     return true;
   } catch (error) {
     if (version !== authVersion) return false;
-    if (error.status === 401) loggedIn(false);
-    else $('status-updated').textContent = '状态刷新失败，将自动重试。' + (error.timeout ? ' 请求已超时。' : '');
+    if (error.status === 401) { loggedIn(false); message('登录已过期，请重新登录。'); }
+    else {
+      $('status-updated').textContent = '';
+      message('状态刷新失败。' + error.message, 0, {key:'status-error',kind:'error'});
+    }
     return false;
   } finally {
     statusBusy = false; $('refresh-status').disabled = false;
@@ -608,10 +605,11 @@ async function refreshLogs(force = false) {
     }
     const updated = data.updated_at ? '日志写入于 ' + timeLabel(data.updated_at * 1000) : '暂无日志写入时间';
     $('log-info').textContent = updated + (data.truncated ? ' · 仅显示末尾部分' : '') + ' · 检查于 ' + timeLabel();
+    window.PanelNotice.forget('logs-error:' + id);
   } catch (error) {
     if (id !== selectedLog || version !== logVersion || auth !== authVersion) return;
-    if (error.status === 401) loggedIn(false);
-    else $('log-info').textContent = error.message + ' 将自动重试。';
+    if (error.status === 401) { loggedIn(false); message('登录已过期，请重新登录。'); }
+    else message(error.message + ' 将自动重试。', 0, {key:'logs-error:' + id,kind:'error'});
   } finally {
     logsBusy = false; $('refresh-logs').disabled = false;
     if (logsQueued) { logsQueued = false; void refreshLogs(true); }
@@ -652,22 +650,21 @@ $('new-user-form').onsubmit = async event => {
   event.preventDefault();
   if (userActionBusy || !authenticated || !currentUser || currentUser.role !== 'admin') return;
   const username = $('new-username').value.trim(), password = $('new-user-password').value, minecraft_name = $('new-minecraft-name').value.trim();
-  if (!username || !password || !minecraft_name) { $('user-admin-message').textContent = '请填写用户名、密码和 Minecraft 玩家名。'; return; }
-  if (!validNewPassword(password)) { $('user-admin-message').textContent = '新密码只能包含英文字母、数字和英文符号，且不能包含空格，长度需为 8–128 位。'; return; }
+  if (!username || !password || !minecraft_name) { message('请填写用户名、密码和 Minecraft 玩家名。'); return; }
+  if (!validNewPassword(password)) { message('新密码只能包含英文字母、数字和英文符号，且不能包含空格，长度需为 8–128 位。'); return; }
   userActionBusy = true; const version = authVersion, button = event.currentTarget.querySelector('button'); button.disabled = true;
   try {
     await request('/api/users', {username, password, minecraft_name});
     if (version !== authVersion) return;
     $('new-user-password').value = ''; $('new-username').value = ''; $('new-minecraft-name').value = '';
-    $('user-admin-message').textContent = '用户已创建。'; await refreshUsers();
-  } catch (error) { if (version === authVersion) $('user-admin-message').textContent = error.message; }
+    message('用户已创建。'); await refreshUsers();
+  } catch (error) { if (version === authVersion) message(error.message); }
   finally { userActionBusy = false; button.disabled = false; }
 };
 $('refresh-status').onclick = () => loadServers();
 $('refresh-logs').onclick = () => refreshLogs(true);
 $('auto-logs').onchange = () => { if ($('auto-logs').checked) void refreshLogs(true); };
 $('close-logs').onclick = () => { selectedLog = null; logVersion++; $('log-viewer').hidden = true; $('log-text').textContent = ''; };
-$('close-safety').onclick = () => $('safety-policy').close();
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { void refreshStatus(true); void refreshLogs(); }
 });
@@ -675,4 +672,5 @@ setInterval(() => { if (!document.hidden) void refreshStatus(); }, 3000);
 setInterval(() => { if (!document.hidden) void refreshLogs(); }, 3000);
 setInterval(() => { if (!document.hidden && authenticated) refreshShutdownCountdown(); }, 1000);
 clearShutdownToast();
+clearInlineNotices();
 void restoreSession(false);

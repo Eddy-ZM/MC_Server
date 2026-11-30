@@ -53,6 +53,8 @@ function makeEnvironment(login = true, browser = {}, options = {}) {
       throw new Error('Unexpected endpoint: ' + url);
     }});
   env.sessionReply = options.sessionReply;
+  context.window.setTimeout=context.setTimeout; context.window.clearTimeout=context.clearTimeout;
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','..','panel','notifications.js'),'utf8'),context,{filename:'notifications.js'});
   vm.runInContext(source, context, {filename: 'app.js'});
   if (login) vm.runInContext('authVersion++; loggedIn(true); void refreshStatus();', context);
   env.context = context; env.$ = id => document.getElementById(id); env.get = expression => vm.runInContext(expression, context);
@@ -141,7 +143,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   });
   await test('session failure leaves password login usable and can be manually retried without replaying POST',async()=>{
     const env=makeEnvironment(false,{}, {sessionReply:()=>response({error:'fixture session unavailable'},503)});await settle();
-    assert.ok(env.$('message').textContent.includes('自动登录暂不可用'));
+    assert.ok(env.$('notice-text').textContent.includes('自动登录暂不可用'));
     assert.equal(env.$('user-list').children.length,1);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
     env.$('user-list').children[0].onclick();await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
     assert.equal(env.calls.filter(call=>call.url==='/api/login').length,1);assert.equal(env.$('login').hidden,true);
@@ -171,7 +173,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.deepEqual(JSON.parse(request.options.body),{current_password:'fixture-current',new_password:'fixture-new-password',confirm_password:'fixture-new-password'});
     assert.equal(request.options.headers['X-CSRF-Token'],'csrf-fixture');assert.equal(request.options.credentials,'same-origin');
     assertEmptyPasswordForm(env);assert.equal(env.$('password-dialog').open,false);assert.equal(env.$('change-password').hidden,true);
-    assert.equal(env.$('login').hidden,false);assert.equal(env.$('user-picker').hidden,false);assert.equal(env.$('message').textContent,'密码已修改，请重新登录');
+    assert.equal(env.$('login').hidden,false);assert.equal(env.$('user-picker').hidden,false);assert.equal(env.$('notice-text').textContent,'密码已修改，请重新登录');
     assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
     assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1,'Password change must not try remembered-session recovery');
     assert.ok(env.calls.filter(call=>call.url==='/api/users').length>=1);
@@ -180,7 +182,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const env=makeEnvironment();await settle();env.$('change-password').onclick();
     for(const values of [['','valid-pass','valid-pass'],['c'.repeat(129),'valid-pass','valid-pass'],['current','short','short'],['current','n'.repeat(129),'n'.repeat(129)],['current','valid-pass','different-pass']]){
       fillPasswordForm(env,...values);await submitPassword(env);assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0);
-      assert.ok(env.$('password-message').textContent.length>0);
+      assert.ok(env.$('notice-text').textContent.length>0);
     }
     assert.ok(html.includes('新密码需为 8–128 位英文字母、数字或英文符号，不含空格。修改后请重新登录。'));
     for(const size of [8,128]){
@@ -193,7 +195,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     for(const candidate of ['新密码abc123','abcdefg中','abcdefgé','abcdefg😀',' abcdefgh','abcdefgh ','abcd efgh','abcd\nefgh','abcdefgh\n','abcdefgh\r\n','abcdefgh\u2028','abcd\tefgh','abcd\u007fefgh']){
       fillPasswordForm(env,'旧密码保持兼容',candidate);await submitPassword(env);
       assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,0,candidate);
-      assert.equal(env.$('password-message').textContent,'新密码只能包含英文字母、数字和英文符号，且不能包含空格。');
+      assert.equal(env.$('notice-text').textContent,'新密码只能包含英文字母、数字和英文符号，且不能包含空格。');
     }
     const punctuation='Ab12@/_!~#$%&*()+-={}[]:;,.?<>"\'\\`|';
     fillPasswordForm(env,'旧密码保持兼容',punctuation);await submitPassword(env);
@@ -207,7 +209,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
       env.$('new-user-password').value=candidate;
       await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
       assert.equal(env.calls.filter(call=>call.url==='/api/users'&&call.options.method==='POST').length,0,candidate);
-      assert.ok(env.$('user-admin-message').textContent.includes('英文字母、数字和英文符号'));
+      assert.ok(env.$('notice-text').textContent.includes('英文字母、数字和英文符号'));
     }
     env.$('new-user-password').value='Fixture@/_123';env.routes.set('/api/users',options=>options.method?response({id:'new'},201):response({users:env.users}));
     await env.$('new-user-form').onsubmit({preventDefault(){},currentTarget:env.$('new-user-form')});
@@ -220,7 +222,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,1);assert.equal(env.$('password-submit').disabled,true);
     pending.resolve(response({error:'<img src=x> 当前密码不正确'},403));await first;
     assert.equal(env.$('password-dialog').open,true);assert.equal(env.$('password-submit').disabled,false);
-    assert.ok(env.$('password-message').textContent.includes('<img src=x> 当前密码不正确'));assert.equal(env.$('login').hidden,true);
+    assert.ok(env.$('notice-text').textContent.includes('<img src=x> 当前密码不正确'));assert.equal(env.$('login').hidden,true);
     await settle();assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,1);
     env.routes.set('/api/account/password',()=>response({ok:true}));await submitPassword(env);
     assert.equal(env.calls.filter(call=>call.url==='/api/account/password').length,2);assertEmptyPasswordForm(env);
@@ -256,7 +258,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
       env.context.loggedIn(true,{id:'other',username:'Other Player',role:'user'});
       pending.resolve(response(responseStatus===200?{ok:true}:{error:'Old password error'},responseStatus));await request;
       assert.equal(env.$('current-user').textContent,'Other Player');assert.equal(env.$('login').hidden,true);assertEmptyPasswordForm(env);
-      assert.equal(env.$('password-message').textContent,'');assert.equal(env.$('message').textContent.includes('密码已修改'),false);
+      assert.equal(env.$('notice-text').textContent,'');assert.equal(env.$('notice-text').textContent.includes('密码已修改'),false);
       assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
     }
   });
@@ -294,7 +296,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const env=makeEnvironment(false);await settle();env.$('user-list').children[0].onclick();
     env.routes.set('/api/login',()=>response({error:'此账号已绑定其他 Tailscale 设备'},403));
     await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
-    assert.ok(env.$('message').textContent.includes('已绑定其他'));assert.equal(env.calls.filter(call=>call.url==='/api/status').length,0);
+    assert.ok(env.$('notice-text').textContent.includes('已绑定其他'));assert.equal(env.calls.filter(call=>call.url==='/api/status').length,0);
     assert.equal(env.calls.filter(call=>call.url==='/api/login').length,1);assert.equal(env.$('login-form').querySelector('button').disabled,false);
   });
   await test('switching selected users clears passwords and literal usernames cannot inject HTML',async()=>{
@@ -332,14 +334,14 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.users=[env.user,{id:'player',username:'Player',role:'user'}];await env.context.refreshStatus();await settle();
     await env.context.deleteUser(env.user);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/delete').length,0);
-    assert.ok(env.$('user-admin-message').textContent.includes('不能删除'));
+    assert.ok(env.$('notice-text').textContent.includes('不能删除'));
     env.routes.set('/api/users/delete',()=>response({error:'fixture delete rejected'},409));
     env.confirmValue=false;await env.context.deleteUser(env.users[1]);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/delete').length,0);
     env.confirmValue=true;await env.context.deleteUser(env.users[1]);
     const request=env.calls.find(call=>call.url==='/api/users/delete');
     assert.deepEqual(JSON.parse(request.options.body),{id:'player'});assert.equal(request.options.headers['X-CSRF-Token'],'csrf-fixture');
-    assert.ok(env.$('user-admin-message').textContent.includes('fixture delete rejected'));
+    assert.ok(env.$('notice-text').textContent.includes('fixture delete rejected'));
   });
   await test('ordinary players cannot invoke user administration even by calling handlers directly',async()=>{
     const env=makeEnvironment();await settle();
@@ -374,7 +376,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const row=env.$('admin-users').children[0];assert.equal(row.children[2].children[0].disabled,true);
     await env.context.changeUserRole(env.users[0],'user');await env.context.deleteUser(env.users[0]);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/role'||call.url==='/api/users/delete').length,0);
-    assert.ok(env.$('user-admin-message').textContent.includes('不能删除'));
+    assert.ok(env.$('notice-text').textContent.includes('不能删除'));
   });
   await test('administrator can downgrade self and immediately loses management controls and stale status cannot restore them',async()=>{
     const env=makeEnvironment();await settle();env.user={id:'mod',username:'Moderator',role:'admin'};
@@ -383,7 +385,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.routes.set('/api/users/role',()=>response({user:{id:'mod',username:'Moderator',role:'user'}}));
     await env.context.changeUserRole(env.user,'user');
     assert.equal(env.$('user-admin').hidden,true);assert.equal(env.$('admin-users').children.length,0);
-    assert.equal(env.$('current-user').textContent,'Moderator');assert.ok(env.$('message').textContent.includes('标准用户'));
+    assert.equal(env.$('current-user').textContent,'Moderator');assert.ok(env.$('notice-text').textContent.includes('标准用户'));
     oldStatus.resolve(response({csrf:'csrf-fixture',servers:env.servers,user:env.user}));await refresh;
     assert.equal(env.$('user-admin').hidden,true);
     await env.context.changeUserRole({id:'player',username:'Player',role:'user'},'admin');
@@ -394,7 +396,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.users=[{id:'player',username:'Player',role:'user'}];await env.context.refreshStatus();await settle();
     const controls=env.$('admin-users').children[0].children[2],select=controls.children[0],save=controls.children[1];select.value='admin';select.onchange();
     env.routes.set('/api/users/role',()=>response({error:'fixture role denied'},403));await save.onclick();
-    assert.ok(env.$('user-admin-message').textContent.includes('fixture role denied'));
+    assert.ok(env.$('notice-text').textContent.includes('fixture role denied'));
     assert.equal(select.disabled,false);assert.equal(save.disabled,false);assert.equal(env.$('user-admin').hidden,false);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
     await env.context.changeUserRole(env.users[0],'owner');assert.equal(env.calls.filter(call=>call.url==='/api/users/role').length,1);
@@ -453,13 +455,13 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   await test('device fetch errors allow explicit retry and unauthorized responses clear private data',async()=>{
     const env=await adminEnvironment(),row=env.$('admin-users').children[0],button=row.children[3],panel=row.children[4];
     env.routes.set('/api/users/devices',()=>response({error:'fixture unavailable'},503));await button.onclick();
-    assert.ok(content(panel).includes('fixture unavailable'));assert.equal(button.disabled,false);
+    assert.ok(env.$('notice-text').textContent.includes('fixture unavailable'));assert.equal(button.disabled,false);
     env.routes.set('/api/users/devices',()=>response({devices:[deviceRecord()],max_devices:2}));await button.onclick();assert.ok(content(panel).includes('First Laptop'));
     assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,2);
     env.user={id:'admin',username:'Admin',role:'user'};
     env.routes.set('/api/users/devices',()=>response({error:'设备记录访问权限不足'},403));await button.onclick();await settle();
     assert.equal(panel.hidden,true);assert.equal(content(panel),'');assert.equal(env.$('user-admin').hidden,true);
-    assert.ok(env.$('message').textContent.includes('权限不足'));
+    assert.ok(env.$('notice-text').textContent.includes('权限不足'));
     const expired=await adminEnvironment(),oldPanel=expired.$('admin-users').children[0].children[4];
     expired.routes.set('/api/users/devices',()=>response({error:'登录已过期'},401));await expired.$('admin-users').children[0].children[3].onclick();
     assert.equal(oldPanel.hidden,true);assert.equal(content(oldPanel),'');assert.equal(expired.$('login').hidden,false);
@@ -475,7 +477,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
   await test('anonymous user directory failure is retryable and never starts status polling',async()=>{
     const env=makeEnvironment(false);await settle();
     env.routes.set('/api/users',()=>response({error:'fixture unavailable'},503));await env.$('refresh-users').onclick();
-    assert.ok(env.$('users-info').textContent.includes('fixture unavailable'));assert.equal(env.$('refresh-users').disabled,false);
+    assert.ok(env.$('notice-text').textContent.includes('fixture unavailable'));assert.equal(env.$('refresh-users').disabled,false);
     env.routes.set('/api/users',()=>response([{id:'plain',username:'Plain array user'}]));await env.$('refresh-users').onclick();
     assert.equal(env.$('user-list').children[0].children[1].textContent,'Plain array user');
     assert.equal(env.calls.filter(call=>call.url==='/api/status').length,0);
@@ -491,7 +493,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.context.refreshStatus();
     assert.equal(env.get("cards.get('first').shutdownInfo.textContent"),'');
     assert.equal(env.get("cards.get('first').shutdownInfo.hidden"),true);
-    assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.$('notice-banner').hidden,true);
   });
   await test('observed shutdown completion shows one three-second banner then disappears without replay',async()=>{
     const env=makeEnvironment();await settle();const deadline=Date.now()/1000+60;
@@ -499,23 +501,23 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.context.refreshStatus();
     env.servers[0].shutdown={status:'completed',deadline,message:'服务器已保存并关闭'};
     await env.context.refreshStatus();
-    assert.equal(env.$('shutdown-toast').hidden,false);
-    assert.ok(env.$('shutdown-toast').textContent.includes('First Server')&&env.$('shutdown-toast').textContent.includes('服务器已保存并关闭'));
+    assert.equal(env.$('notice-banner').hidden,false);
+    assert.ok(env.$('notice-text').textContent.includes('First Server')&&env.$('notice-text').textContent.includes('服务器已保存并关闭'));
     const timers=[...env.timers.values()].filter(item=>item.milliseconds===3000);
     assert.equal(timers.length,1);timers[0].callback();
-    assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.$('notice-banner').hidden,true);
     await env.context.refreshStatus();await env.context.refreshStatus();
-    assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.$('notice-banner').hidden,true);
     assert.equal(env.get("cards.get('first').shutdownInfo.hidden"),true);
   });
   await test('logout clears shutdown banner and completed history never reappears on next login',async()=>{
     const env=makeEnvironment();await settle();const deadline=Date.now()/1000;
     env.servers[0].shutdown={status:'stopping',deadline,message:'Saving'};await env.context.refreshStatus();
     env.servers[0].shutdown={status:'completed',deadline,message:'服务器已保存并关闭'};await env.context.refreshStatus();
-    assert.equal(env.$('shutdown-toast').hidden,false);
-    env.context.loggedIn(false);assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.$('notice-banner').hidden,false);
+    env.context.loggedIn(false);assert.equal(env.$('notice-banner').hidden,true);
     env.context.loggedIn(true);await env.context.refreshStatus();
-    assert.equal(env.$('shutdown-toast').hidden,true);
+    assert.equal(env.$('notice-banner').hidden,true);
   });
   await test('available client uses same-origin ZIP link and missing or untrusted URL is disabled', async () => {
     const env = makeEnvironment(); await settle();
@@ -585,50 +587,45 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.context.refreshStatus(); env.routes.set('/api/shutdown',hanging);
     const task=env.context.shutdownServer('first'); env.fireTimeout(); await task;
     assert.equal(env.get('shutdownBusy'),false);
-    assert.ok(env.$('message').textContent.includes('结果暂时未知'));
+    assert.ok(env.$('notice-text').textContent.includes('结果暂时未知'));
     env.servers[0].shutdown={status:'stopping',deadline:Date.now()/1000,message:'Saving'};
     await env.context.refreshStatus();
     assert.equal(env.get("cards.get('first').stop.disabled"),true);
     assert.equal(env.get("cards.get('first').start.disabled"),true);
     assert.equal(env.get("cards.get('first').stop.textContent"),'正在关服…');
   });
-  await test('online-player policy shows exact safety modal without scheduling or retrying', async () => {
+  await test('online-player policy uses an exact three-second banner without scheduling or retrying', async () => {
     const env=makeEnvironment(); await settle();
-    env.servers[0].can_stop=true; env.servers[0].can_start=false;
-    await env.context.refreshStatus();
+    env.servers[0].can_stop=true; env.servers[0].can_start=false; await env.context.refreshStatus();
     env.routes.set('/api/shutdown',()=>response({code:'players_online',title:'untrusted title',error:'untrusted body'},409));
     await env.context.shutdownServer('first');
-    assert.equal(env.$('safety-policy').open,true);
-    assert.equal(env.$('safety-title').textContent,'服务器安全策略中心');
-    assert.equal(env.$('safety-content').textContent,'服务器正在使用，请等待玩家全部退出后关闭。');
+    assert.equal(env.$('notice-banner').hidden,false);
+    assert.equal(env.$('notice-title').textContent,'服务器安全策略中心');
+    assert.equal(env.$('notice-text').textContent,'服务器正在使用，请等待玩家全部退出后关闭。');
     assert.equal(env.calls.filter(c=>c.url==='/api/shutdown').length,1);
     assert.equal(env.get("cards.get('first').server.shutdown"),undefined);
     assert.equal(env.get('shutdownBusy'),false);
-    const before=env.calls.length;
-    env.$('close-safety').onclick();
-    assert.equal(env.$('safety-policy').open,false);
-    assert.equal(env.calls.length,before);
+    const timeout=[...env.timers.values()].find(timer=>timer.milliseconds===3000);assert.ok(timeout);timeout.callback();
+    assert.equal(env.$('notice-banner').hidden,true);
   });
-  await test('players returning during an observed countdown trigger the safety modal only once', async () => {
-    const env=makeEnvironment(); await settle();
-    const deadline=Date.now()/1000+60;
-    env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};
-    await env.context.refreshStatus();
+  await test('observed cancellation appears once and polling or relogin cannot replay it', async () => {
+    const env=makeEnvironment();await settle();const deadline=Date.now()/1000+60;
+    env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};await env.context.refreshStatus();
     env.servers[0].shutdown={status:'cancelled',deadline,code:'players_online',message:'服务器正在使用，请等待玩家全部退出后关闭。'};
-    await env.context.refreshStatus();
-    assert.equal(env.$('safety-policy').showCount,1);
-    env.$('close-safety').onclick();
-    await env.context.refreshStatus(); await env.context.refreshStatus();
-    assert.equal(env.$('safety-policy').showCount,1);
-    assert.equal(env.$('safety-policy').open,false);
+    await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,false);
+    [...env.timers.values()].find(timer=>timer.milliseconds===3000).callback();
+    await env.context.refreshStatus();await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+    assert.equal(env.get("cards.get('first').shutdownInfo.textContent"),'');
+    env.context.loggedIn(false);env.context.loggedIn(true,env.user);await env.context.refreshStatus();
+    assert.equal(env.$('notice-banner').hidden,true);
   });
-  await test('historical safety cancellation does not show a new modal on login', async () => {
-    const env=makeEnvironment(); await settle();
-    env.servers[0].shutdown={status:'cancelled',deadline:1000,code:'players_online',message:'Old cancellation'};
-    await env.context.refreshStatus();
-    assert.equal(env.$('safety-policy').showCount,0);
-    assert.ok(html.includes('<dialog id="safety-policy"'));
-    assert.ok(html.includes('服务器安全策略中心'));
+  await test('historical cancelled and failed shutdown messages are absent on login', async () => {
+    for(const status of ['cancelled','failed']){
+      const env=makeEnvironment();await settle();env.servers[0].shutdown={status,deadline:1000,code:'players_online',message:'Old cancellation'};
+      await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+      assert.equal(env.get("cards.get('first').shutdownInfo.textContent"),'');
+      assert.ok(!html.includes('<dialog id="safety-policy"'));
+    }
   });
   await test('confirmation cancellation never posts a start request', async () => {
     const env = makeEnvironment(); await settle(); env.confirmValue = false;
@@ -652,7 +649,7 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const env = makeEnvironment(); await settle(); const card = env.get("cards.get('first').card");
     env.routes.set('/api/status', hanging);
     const request = env.context.refreshStatus(); env.fireTimeout(); await request;
-    assert.equal(env.get('statusBusy'), false); assert.ok(env.$('status-updated').textContent.includes('超时'));
+    assert.equal(env.get('statusBusy'), false); assert.ok(env.$('notice-text').textContent.includes('超时'));
     env.routes.delete('/api/status'); env.servers = [env.server('first', false, 'running')]; await env.context.refreshStatus();
     assert.equal(env.get("cards.get('first').start.disabled"), true);
     env.servers = [env.server('first', true, 'ended')]; await env.context.refreshStatus();
@@ -664,8 +661,8 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const env = makeEnvironment(); await settle(); env.routes.set('/api/start', hanging);
     const start = env.context.startServer('first'); env.fireTimeout(); await start;
     assert.equal(env.get('launchBusy'), false); assert.equal(env.get('statusBusy'), false);
-    assert.ok(env.$('message').textContent.includes('结果暂时未知'));
-    assert.ok(env.$('message').textContent.includes('请勿盲目重复点击'));
+    assert.ok(env.$('notice-text').textContent.includes('结果暂时未知'));
+    assert.ok(env.$('notice-text').textContent.includes('请勿盲目重复点击'));
     assert.ok(env.$('status-updated').textContent.startsWith('状态更新于'));
   });
   await test('logs use GET and literal text, preserve scroll, and honor auto-refresh switch', async () => {
@@ -708,6 +705,23 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     await env.$('logout').onclick(); pending.resolve(response({text: 'PRIVATE_OLD_LOG', exists: true})); await settle();
     assert.equal(env.$('log-text').textContent, ''); assert.equal(env.$('log-viewer').hidden, true);
     assert.equal(env.get('cards.size'), 0); assert.equal(env.get('authenticated'), false);
+  });
+  await test('status and log polling report each outage once and allow a new banner after recovery',async()=>{
+    const env=makeEnvironment();await settle();
+    const expire=()=>{const timer=[...env.timers.values()].find(item=>item.milliseconds===3000);assert.ok(timer);timer.callback();};
+    env.routes.set('/api/status',()=>response({error:'status fixture unavailable'},503));
+    await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,false);
+    assert.equal(env.$('message').hidden,true);assert.equal(env.$('message').textContent,'');
+    expire();await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+    env.routes.delete('/api/status');await env.context.refreshStatus();
+    env.routes.set('/api/status',()=>response({error:'status fixture unavailable'},503));
+    await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,false);expire();
+    env.routes.set('/api/logs/first',()=>response({error:'logs fixture unavailable'},503));
+    env.context.selectLogs('first');await settle();assert.match(env.$('notice-text').textContent,/logs fixture/);
+    expire();await env.context.refreshLogs(true);assert.equal(env.$('notice-banner').hidden,true);
+    env.routes.delete('/api/logs/first');await env.context.refreshLogs(true);
+    env.routes.set('/api/logs/first',()=>response({error:'logs fixture unavailable'},503));
+    await env.context.refreshLogs(true);assert.equal(env.$('notice-banner').hidden,false);
   });
   await test('visible tab refreshes status and UI includes readonly log and author footer', async () => {
     const env = makeEnvironment(); await settle(); const before = env.calls.filter(call => call.url === '/api/status').length;

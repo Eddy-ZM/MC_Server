@@ -21,7 +21,7 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 - 每次面板启动扫描 `D:\MinecraftServer`，识别手动加入的服务端；不会自动启动游戏服务器。
 - 同步网页启动和主机直接启动的服务器状态；日志不能输入命令。读取原始日志字节，兼容 UTF-8、GBK/GB18030、带 BOM 的 UTF-16，并处理实时半个中文字符。
 - 启动前确认；运行后显示红色“关服”按钮。一分钟倒计时可取消；有人在线时阻止关服并显示“服务器安全策略中心”。
-- 完成关服后只显示一次顶部横幅，3 秒消失；卡片和重新登录不显示历史完成提示。
+- 操作结果、校验错误、加载失败和安全策略提示统一为顶部横幅，3 秒后消失；后台轮询不反复弹出同一错误，重新登录（含自动登录）不重放历史关服或导入结果。服务器运行状态、关服倒计时、导入进度和只读日志继续实时显示。
 - 登录后每 3 秒刷新状态；日期为日/月/年。导入和首次加载提供加载状态及超时重试。
 - 导入 ZIP、MRPACK、7Z、RAR、TAR、TAR.GZ、TGZ；支持有可靠版本信息的服务端包，以及 CurseForge、Modrinth、Prism/MultiMC、HMCL/PCL、原始客户端实例。
 - 分析 Minecraft 和加载器版本，准备原版、Forge、NeoForge、Fabric 服务端，隔离启动测试并验证保存退出，通过后才登记。
@@ -101,6 +101,7 @@ python -m unittest discover -s tests -p 'test_*.py' -q
 node tests/js/test-ui.cjs
 node tests/js/test-import-ui.cjs
 node tests/js/test-loading-ui.cjs
+node tests/js/test-notifications.cjs
 ```
 
 真实隔离开服、网络规则、TLS/Tailscale 和下载检查属于部署验证，不由仓库单元测试替代，详见 [验证记录](docs/validation.md)。

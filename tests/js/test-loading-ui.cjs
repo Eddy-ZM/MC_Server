@@ -105,6 +105,7 @@ function environment(integrated = false, options = {}) {
   };
   window.setTimeout = sandbox.setTimeout; window.clearTimeout = sandbox.clearTimeout;
   const context = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(root,'notifications.js'),'utf8'),context,{filename:'notifications.js'});
   vm.runInContext(source, context, {filename: 'loading.js'});
   assert.ok(window.PageLoading, 'PageLoading public API is missing');
   for (const name of ['begin', 'end', 'finishBoot', 'fail', 'dismiss']) {
@@ -152,10 +153,10 @@ function released(env) {
   assert.notEqual(env.$('page-content').getAttribute('aria-busy'), 'true');
 }
 function failed(env) {
-  visible(env);
-  assert.equal(env.$('loading-spinner').hidden, true, 'Failure must stop the spinner');
-  assert.equal(env.$('loading-retry').hidden, false, 'Failure must offer manual retry');
-  assert.equal(env.$('loading-dismiss').hidden, false, 'Failure must allow returning to the page');
+  released(env);
+  assert.equal(env.$('notice-banner').hidden,false,'Failure must show a banner');
+  assert.notEqual(env.$('notice-text').textContent,'');
+  assert.equal(env.$('notice-retry').hidden,false,'Failure must offer manual retry');
 }
 
 let passed = 0;
@@ -190,10 +191,10 @@ test('duplicate and unknown token completion cannot finish a newer request', () 
   env.api.end(current); released(env);
 });
 
-test('failed foreground request remains visible after end and finishBoot', () => {
+test('failed request releases loading while late completion leaves the three-second banner intact', () => {
   const env = environment(); env.api.finishBoot();
   const token = env.api.begin('正在启动'); env.api.fail('连接失败，请检查网络');
-  const text = env.$('loading-title').textContent + env.$('loading-detail').textContent;
+  const text = env.$('notice-text').textContent;
   assert.ok(text.includes('连接失败')); failed(env);
   env.api.end(token); env.api.finishBoot(); failed(env);
   assert.equal(env.reloads, 0);
@@ -203,21 +204,23 @@ test('custom retry happens only on a user click and never automatically replays 
   const env = environment(); env.api.finishBoot();
   let retries = 0;
   env.api.fail('启动结果未知', () => { retries++; }); failed(env);
-  env.advance(120000); assert.equal(retries, 0); assert.equal(env.reloads, 0); failed(env);
-  env.$('loading-retry').click(); assert.equal(retries, 1); assert.equal(env.reloads, 0);
+  env.advance(120000); assert.equal(retries, 0); assert.equal(env.reloads, 0); released(env);
+  assert.equal(env.$('notice-banner').hidden,true);
+  env.api.fail('重试失败',()=>{retries++;});
+  env.$('notice-retry').click(); assert.equal(retries, 1); assert.equal(env.reloads, 0);
   assert.equal(env.requests, 0);
 });
 
 test('default retry reloads only when the retry button is clicked', () => {
   const env = environment(); env.api.finishBoot(); env.api.fail('加载失败');
-  env.advance(60000); assert.equal(env.reloads, 0);
-  env.$('loading-retry').click(); assert.equal(env.reloads, 1);
+  env.advance(60000); assert.equal(env.reloads, 0);assert.equal(env.$('notice-banner').hidden,true);
+  env.api.fail('再次加载失败');env.$('notice-retry').click(); assert.equal(env.reloads, 1);
 });
 
 test('failure dismiss button releases page and stale requests cannot affect a new loading session', () => {
   const env = environment(); env.api.finishBoot();
   const old = env.api.begin('旧请求'); env.api.fail('旧请求失败');
-  env.$('loading-dismiss').click(); released(env);
+  env.api.dismiss(); released(env);
   const current = env.api.begin('新请求'); visible(env);
   assert.equal(env.$('loading-spinner').hidden, false);
   env.api.end(old); visible(env);
@@ -234,7 +237,7 @@ test('boot watchdog shows recoverable failure at 15 seconds without network traf
   assert.equal(env.$('loading-spinner').hidden, false);
   env.advance(1); failed(env); assert.equal(env.reloads, 0);
   assert.equal(env.requests, 0); assert.equal(env.intervals.size, 0);
-  env.$('loading-dismiss').click(); released(env);
+  env.api.dismiss(); released(env);
 });
 
 test('foreground watchdog shows recoverable failure at 30 seconds and late completion preserves it', () => {
@@ -264,7 +267,7 @@ test('loading messages render literal text and module creates no fetch or pollin
   const token = env.api.begin(unsafe);
   assert.ok((env.$('loading-title').textContent + env.$('loading-detail').textContent).includes(unsafe));
   env.api.fail(unsafe);
-  assert.ok((env.$('loading-title').textContent + env.$('loading-detail').textContent).includes(unsafe));
+  assert.equal(env.$('notice-text').textContent,unsafe);
   env.api.end(token); env.api.dismiss(); env.advance(120000);
   assert.equal(env.requests, 0); assert.equal(env.intervals.size, 0);
 });
@@ -291,7 +294,7 @@ test('loading messages render literal text and module creates no fetch or pollin
     const env=environment(true,{sessionReply:()=>Promise.resolve(response({error:'fixture restore failed'},503))});await settle();failed(env);
     assert.equal(env.$('user-list').children.length,1);assert.equal(env.calls.filter(call=>call.options.method==='POST').length,0);
     env.routes.set('/api/session',()=>Promise.resolve(response({error:'expired'},401)));
-    env.$('loading-retry').click();await settle();released(env);
+    env.$('notice-retry').click();await settle();released(env);
     assert.equal(env.calls.filter(call=>call.url==='/api/session').length,2);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
     await env.selectUser();await env.submit();released(env);
     const body=JSON.parse(env.calls.find(call=>call.url==='/api/login').options.body);assert.equal(typeof body.remember,'boolean');
@@ -317,10 +320,10 @@ test('loading messages render literal text and module creates no fetch or pollin
     }));
     await env.selectUser();
     const submitted = env.submit(); visible(env); env.advance(10000); await submitted; failed(env);
-    env.advance(60000); failed(env);
+    env.advance(60000); released(env);assert.equal(env.$('notice-banner').hidden,true);
     assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);
     assert.equal(env.reloads, 0);
-    env.$('loading-dismiss').click(); released(env);
+    env.api.dismiss(); released(env);
     assert.equal(env.$('login-form').querySelector('button').disabled, false);
   });
 
@@ -339,7 +342,7 @@ test('loading messages render literal text and module creates no fetch or pollin
     assert.equal(env.calls.filter(call => call.url === '/api/status').length, 1);
     assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);
     env.routes.set('/api/status', async () => response({csrf: 'fixture-csrf', servers: []}));
-    env.$('loading-retry').click(); await settle(); released(env);
+    env.$('notice-retry').click(); await settle(); released(env);
     assert.equal(env.calls.filter(call => call.url === '/api/status').length, 2);
     assert.equal(env.calls.filter(call => call.url === '/api/login').length, 1);
   });
