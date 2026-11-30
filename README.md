@@ -19,6 +19,7 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 - 所有登录用户均可点击“修改密码”，输入当前密码并确认新密码。新建或修改密码限定 8–128 位英文字母、数字或英文符号（支持 `@`、`_`），禁止中文、空格及非 ASCII 字符，前后端同时校验；历史密码可验证后改为符合规则的新密码。修改后撤销该账号全部会话及记住登录凭据，要求重新登录；密码凭据版本会随哈希轮换，即使旧令牌尚未从磁盘清理也不能恢复。账号 ID、角色、Minecraft 名称和设备绑定不变。旧版未带凭据版本的记住登录需要重新登录一次。
 - 所有账号成功登录均记录服务端核实的 Tailscale 设备，每个账号最多绑定两个不同节点，第三台拒绝登录。同节点换浏览器或清 Cookie 不增加名额。一个节点仍只绑定一个普通账号；Admin、EdwardMu 可在普通账号已绑定的节点登录，但同样记录设备并受两个设备上限限制。管理员可在用户管理中按账号查看首次及最近设备信息。复制会话到其他节点会被拒绝。
 - 每次面板启动扫描 `D:\MinecraftServer`，识别手动加入的服务端；不会自动启动游戏服务器。
+- 每台服务器提供独立“存档入口”窗口，管理员可检查版本适配、准备运行副本并启用正版验证的同端口世界选择入口；原服及原存档保留，副本进度不自动写回。不同世界可独立运行；隔离管理服及无法核实的版本保持 blocked，尚需逐包实际客户端验收。操作、备份及 modern/legacy 保护范围见 [同端口世界入口](docs/world-gateway.md)。
 - 每台服务器可打开“世界存档”窗口，按固定编号查看已有世界及实际参与玩家。所有登录用户可在完全停服后新建、切换；只改该服的所选世界，不自动开服。DC、OneLuckyBlock 等有地图模板的包默认用模板建立独立新存档；保留旧世界。操作说明及玩家识别边界见 [世界存档管理](docs/world-saves.md)。
 - 存档支持在线修改显示名称，固定编号和真实世界目录不变。仅当前管理员可在完全停服后删除非当前存档：完整世界归档到 `D:\MinecraftServer_Backup\worlds` 后撤下列表，保留恢复信息，失败或中断时可回滚。当前存档需先切换到另一个世界再删除，普通用户不能调用删除接口。
 - 同步网页启动和主机直接启动的服务器状态；日志不能输入命令。读取原始日志字节，兼容 UTF-8、GBK/GB18030、带 BOM 的 UTF-16，并处理实时半个中文字符。
@@ -44,9 +45,11 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 | `panel/` | Python 后端、静态前端、隔离执行器 |
 | `scripts/` | 初始化、专用 Java/网络隔离配置、认证网络策略 |
 | `tests/` | 后端测试和 Node 前端行为测试 |
+| `gateway-selector/` | Java 21 世界选择器源码、构建及临时代理 smoke 工具 |
 | `config.example.json` | 配置字段示例，不是可直接使用的生产配置 |
 | `docs/curseforge-api.md` | 密钥申请和主机配置 |
 | `docs/validation.md` | 验证范围和限制 |
+| `docs/world-gateway.md` | 同端口入口、副本进度、适配与验证边界 |
 
 仓库没有生产密码、API 密钥、TLS 私钥、玩家数据、模组 JAR 或整合包。
 
@@ -58,6 +61,8 @@ Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后�
 
    ```powershell
    python -m pip install -r requirements.txt
+   # 使用入口功能前构建可信选择器；JAVA_HOME 指向受信任的 JDK 21。
+   python gateway-selector/build.py --java-home "$env:JAVA_HOME"
    .\scripts\initialize.ps1 -TailscaleAddress 100.100.100.100 -AdminMinecraftName YourGameName
    ```
 
@@ -109,6 +114,9 @@ node tests/js/test-ui.cjs
 node tests/js/test-import-ui.cjs
 node tests/js/test-loading-ui.cjs
 node tests/js/test-notifications.cjs
+node tests/js/test-world-ui.cjs
+node tests/js/test-world-actions-ui.cjs
+node tests/js/test-gateway-ui.cjs
 ```
 
 真实隔离开服、网络规则、TLS/Tailscale 和下载检查属于部署验证，不由仓库单元测试替代，详见 [验证记录](docs/validation.md)。

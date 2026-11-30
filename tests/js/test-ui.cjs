@@ -855,5 +855,21 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.ok(html.includes('© 2026 Minecraft Server Manage System')); assert.ok(html.includes('不支持输入或执行指令'));
     assert.ok(!/contenteditable|<textarea|id="command"/.test(html));
   });
+  await test('gateway management receives current role and serializes with game and world operations',async()=>{
+    const env=await adminEnvironment();let busy=false;const opens=[],states=[];
+    env.context.window.GatewayPanel={isBusy:()=>busy,updateControls(){},setAuthenticated(active,id,role){states.push({active,id,role});},setServers(){},setStatusUnavailable(){},open(id){opens.push(id);}};
+    env.context.loggedIn(true,env.user);env.context.updateButtons();const entry=env.get("cards.get('first')");
+    entry.gateway.onclick();assert.deepEqual(opens,['first']);assert.equal(states.at(-1).role,'admin');
+    busy=true;env.context.updateButtons();for(const control of ['start','stop','remove','worlds','gateway'])assert.equal(entry[control].disabled,true);
+    const before=env.calls.length;await env.context.startServer('first');await env.context.shutdownServer('first');await env.context.deleteServer('first');entry.worlds.onclick();entry.gateway.onclick();assert.equal(env.calls.length,before);assert.deepEqual(opens,['first']);
+    busy=false;env.context.loggedIn(true,{id:'ordinary',username:'Player',role:'user'});entry.gateway.onclick();assert.equal(opens.length,2);assert.equal(states.at(-1).role,'user');
+    env.context.loggedIn(false);entry.gateway.onclick();assert.equal(opens.length,2);assert.equal(states.at(-1).active,false);
+  });
+  await test('gateway controls receive status failure and recovery without anonymous polling',async()=>{
+    const env=makeEnvironment();await settle();let unknown=0,updates=0;
+    env.context.window.GatewayPanel={isBusy:()=>false,updateControls(){},setAuthenticated(){},setServers(){updates++;},setStatusUnavailable(){unknown++;}};
+    env.routes.set('/api/status',()=>response({error:'fixture connection error'},503));await env.context.refreshStatus();assert.equal(unknown,1);
+    env.routes.delete('/api/status');await env.context.refreshStatus();assert.equal(updates,1);
+  });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

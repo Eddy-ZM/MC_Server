@@ -1,0 +1,167 @@
+'use strict';
+(function () {
+  const $ = id => document.getElementById(id), dialog = $('gateway-dialog');
+  if (!dialog) return;
+  const idPattern = /^[a-z0-9-]{1,40}$/;
+  const labels = {unprepared:'尚未准备',checking:'正在检查适配',preparing:'正在准备组件和存档副本',
+    prepared:'组件已准备',enabled:'入口已启用，等待启动',running:'入口运行中',stopping:'正在保存并关闭入口',
+    blocked:'暂时无法启用此入口',failed:'入口准备未完成'};
+  const names = {check:'检查适配',prepare:'准备组件和副本',enable:'启用入口',disable:'停用入口',remove:'备份并移除入口'};
+  const actions = Object.keys(names);
+  let authenticated=false, identity=null, role=null, selected=null, generation=0, loadVersion=0;
+  let snapshot=null, loading=false, mutation=false, action='', timer=null, statusKnown=false;
+  let servers=new Map();
+  let hooks={request:null,onBusyChange(){},onUnauthorized(){},refreshStatus(){},isBlocked(){return false;}};
+
+  function publicText(value,fallback='',maximum=700) {
+    if (typeof value!=='string') return fallback;
+    const text=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'').slice(0,maximum);
+    if (/(?:[a-zA-Z]:[\\/]|\\\\|(?:secret|password|api[_-]?key|token)\s*[:=])/i.test(text)) return fallback;
+    return text;
+  }
+  function say(text,kind='error',key) {
+    if (text) window.PanelNotice.show(publicText(text,'入口操作暂时无法完成。'),{kind,key});
+  }
+  function pending() { return Boolean(snapshot && ['checking','preparing'].includes(snapshot.status)); }
+  function busy() { return mutation || Boolean(dialog.open && pending()); }
+  function active(version,id) { return authenticated && dialog.open && generation===version && selected===id; }
+  function admin() { return authenticated && role==='admin' && snapshot && snapshot.is_admin===true; }
+  function stopped() {
+    const server=servers.get(selected), plan=server && server.shutdown;
+    return Boolean(statusKnown && server && server.can_start && !server.can_stop &&
+      ['stopped','ended'].includes(server.state) && !(plan && ['scheduled','stopping'].includes(plan.status)));
+  }
+  function allowed(name) {
+    if (!actions.includes(name) || !admin() || !statusKnown || loading || mutation || pending() || hooks.isBlocked()) return false;
+    if (name==='check') return true;
+    return Boolean(stopped() && snapshot['can_'+name]===true);
+  }
+  function updateControls() {
+    $('gateway-refresh').disabled=loading || mutation;
+    $('gateway-admin-actions').hidden=!admin();
+    for (const name of actions) {
+      const button=$('gateway-'+name);
+      button.hidden=!admin();button.disabled=!allowed(name);
+      button.textContent=mutation && action===name ? name==='remove'?'正在备份…':'正在提交…' : names[name];
+    }
+    $('gateway-loading').hidden=!loading;
+  }
+  function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
+  function clear() {
+    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;
+    $('gateway-title').textContent='存档入口';$('gateway-status').textContent='';$('gateway-reason').textContent='';
+    $('gateway-address').textContent='';$('gateway-address-section').hidden=true;
+    $('gateway-plan').replaceChildren();$('gateway-warnings').replaceChildren();$('gateway-world-list').replaceChildren();
+    $('gateway-progress-section').hidden=true;$('gateway-progress-label').textContent='';$('gateway-progress').value=0;
+    $('gateway-validation').hidden=true;$('gateway-worlds-empty').hidden=true;
+    updateControls();if(wasBusy!==busy())hooks.onBusyChange();
+  }
+  function close() { if(dialog.open)dialog.close();clear(); }
+  function schedule() {
+    clearTimer();if(!authenticated || !dialog.open || !selected)return;
+    const version=generation,id=selected;
+    timer=window.setTimeout(()=>{timer=null;if(active(version,id))void refresh();},3000);
+  }
+  function render(data) {
+    if (!data || data.id!==selected || !Object.hasOwn(labels,data.status) || typeof data.enabled!=='boolean')
+      throw new Error('入口状态暂不可用，请刷新后重试。');
+    const wasBusy=busy();snapshot=data;
+    $('gateway-status').textContent=labels[data.status];
+    $('gateway-reason').textContent=publicText(data.reason,'入口状态需由主机管理员检查。');
+    const address=typeof data.public_address==='string'?data.public_address:'';
+    const addressMatch=/^(?:[A-Za-z0-9][A-Za-z0-9.-]{0,250}|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$/.exec(address);
+    const validAddress=addressMatch && Number(addressMatch[1])>=1 && Number(addressMatch[1])<=65535;
+    $('gateway-address-section').hidden=!validAddress;$('gateway-address').textContent=validAddress?address:'';
+    const progress=data.progress && typeof data.progress==='object'?data.progress:null;
+    $('gateway-progress-section').hidden=!progress || !['checking','preparing','stopping'].includes(data.status);
+    $('gateway-progress-label').textContent=progress?publicText(progress.message,'正在处理入口，请稍候…'):'';
+    const percent=progress && Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
+    if(percent===null)$('gateway-progress').removeAttribute('value');else $('gateway-progress').value=percent;
+    const list=$('gateway-plan');list.replaceChildren();
+    const plan=data.plan && typeof data.plan==='object'?data.plan:{};
+    const forwarding={modern:'现代身份转发',legacy:'本机兼容身份转发',bungeeguard:'带密钥身份转发'};
+    const facts=[['Minecraft',plan.minecraft],['加载器',plan.loader],['正版身份',plan.forwarding_mode?(forwarding[plan.forwarding_mode]||'等待适配验证'):null]];
+    for(const [title,value] of facts){const text=publicText(value,'',100);if(text){const item=document.createElement('li');item.textContent=title+'：'+text;list.append(item);}}
+    for(const component of (Array.isArray(plan.components)?plan.components:[]).slice(0,30)) {
+      if(!component || typeof component!=='object')continue;
+      const text=publicText(component.name,'',100),version=publicText(component.version,'',80);
+      if(text){const item=document.createElement('li');item.textContent=text+(version?' · '+version:'');list.append(item);}
+    }
+    const warnings=$('gateway-warnings');warnings.replaceChildren();
+    for(const warning of (Array.isArray(plan.warnings)?plan.warnings:[]).slice(0,20)) {
+      const text=publicText(warning,'此组件需进一步兼容性检查。',350);if(text){const item=document.createElement('li');item.textContent=text;warnings.append(item);}
+    }
+    const verified=data.runtime_verified===true;
+    $('gateway-validation').hidden=!['prepared','enabled','running'].includes(data.status) || verified;
+    const worlds=Array.isArray(data.worlds)?data.worlds:[];
+    $('gateway-worlds-empty').hidden=worlds.length>0;$('gateway-world-list').replaceChildren();
+    const states={stopped:'未启动',starting:'正在启动',running:'运行中',stopping:'正在保存',failed:'启动未完成',unprepared:'等待准备'};
+    for(const world of worlds.slice(0,256)) {
+      if(!world || !Number.isInteger(world.number) || world.number<1 || String(world.id)!==String(world.number))continue;
+      const row=document.createElement('div'),title=document.createElement('strong'),state=document.createElement('span');
+      row.className='gateway-world-row';title.textContent='存档 #'+world.number+' · '+String(world.name||'未命名存档').slice(0,160);
+      const count=Number.isInteger(world.players)&&world.players>=0?world.players:Array.isArray(world.players)?world.players.length:null;
+      state.textContent=(states[world.state]||'状态待确认')+(count===null?'':' · '+count+' 人');
+      row.append(title,state);$('gateway-world-list').append(row);
+    }
+    updateControls();if(wasBusy!==busy())hooks.onBusyChange();
+  }
+  async function refresh() {
+    if(!authenticated || !dialog.open || !selected || loading || mutation || !hooks.request)return;
+    clearTimer();const version=generation,id=selected,requestVersion=++loadVersion;
+    loading=true;updateControls();
+    try {
+      const data=await hooks.request('/api/servers/'+id+'/gateway');
+      if(!active(version,id) || requestVersion!==loadVersion)return;
+      render(data);if(window.PanelNotice.forget)window.PanelNotice.forget('gateway-read:'+id);
+    }catch(error){
+      if(!active(version,id) || requestVersion!==loadVersion)return;
+      const wasBusy=busy();snapshot=null;updateControls();if(wasBusy!==busy())hooks.onBusyChange();
+      if(error.status===401){hooks.onUnauthorized();close();}else say(error.message||'入口状态读取失败，将继续检查。','error','gateway-read:'+id);
+    }finally{
+      if(active(version,id) && requestVersion===loadVersion){loading=false;updateControls();schedule();}
+    }
+  }
+  function confirmation(name) {
+    if(name==='prepare')return '准备此整合包的存档入口吗？\n\n会建立独立服务端和存档副本；入口游戏进度保存在副本中，原服和原存档保留。准备期间请保持原服关闭。';
+    if(name==='enable')return '启用此整合包的固定端口入口吗？\n\n原服需完全关闭。此后“启动服务器”将启动入口，玩家正版登录后选择存档副本。';
+    if(name==='disable')return '停用存档入口吗？\n\n所有入口进程需完全关闭。独立副本保留，“启动服务器”恢复启动原服。';
+    if(name==='remove')return '备份并移除存档入口吗？\n\n入口副本及游戏进度会先保留完整备份；原服务端和原存档保留。';
+    return '';
+  }
+  async function perform(name) {
+    if(!allowed(name))return;
+    const prompt=confirmation(name);if(prompt && !window.confirm(prompt))return;
+    const version=generation,id=selected;mutation=true;action=name;clearTimer();hooks.onBusyChange();updateControls();
+    try {
+      const result=await hooks.request('/api/servers/'+id+'/gateway/'+name,{},120000);
+      if(!active(version,id))return;
+      say(result.message||'入口操作已提交。','success');
+    }catch(error){
+      if(!active(version,id))return;
+      if(error.status===401){hooks.onUnauthorized();close();}
+      else say(error.timeout?'请求超时，结果暂时未知。请刷新入口状态核实，请勿重复提交。':error.message||'入口操作未完成。');
+    }finally{
+      mutation=false;action='';hooks.onBusyChange();
+      if(active(version,id)){updateControls();await refresh();void hooks.refreshStatus();}
+    }
+  }
+  function open(id) {
+    if(!authenticated || !idPattern.test(id||'') || !servers.has(id) || busy() || hooks.isBlocked())return;
+    clear();selected=id;$('gateway-title').textContent=String(servers.get(id).name||'服务器').slice(0,160)+' · 存档入口';
+    dialog.showModal();void refresh();
+  }
+  $('gateway-close').onclick=close;$('gateway-refresh').onclick=()=>void refresh();
+  for(const name of actions)$('gateway-'+name).onclick=()=>perform(name);
+  dialog.onclose=clear;dialog.oncancel=clear;
+  window.GatewayPanel=Object.freeze({configure(options){hooks={...hooks,...options};},open,close,refresh,isBusy:busy,updateControls,
+    setAuthenticated(active,userId,userRole='user'){
+      const nextRole=active&&userRole==='admin'?'admin':active?'user':null;
+      if(authenticated!==Boolean(active)||identity!==userId||role!==nextRole)close();
+      authenticated=Boolean(active);identity=active?userId:null;role=nextRole;updateControls();
+    },
+    setServers(list){servers=new Map((Array.isArray(list)?list:[]).map(server=>[server.id,server]));statusKnown=true;if(selected&&!servers.has(selected))close();updateControls();},
+    setStatusUnavailable(){statusKnown=false;updateControls();}
+  });
+  clear();
+})();

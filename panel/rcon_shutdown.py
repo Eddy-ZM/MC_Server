@@ -14,7 +14,8 @@ SHUTDOWN_DELAY_SECONDS = 60
 # reconstruct the Chinese text; this works with both GBK and UTF-8 JVMs.
 WARN_ONE = 'tellraw @a '+json.dumps({'text':'[Server] 服务器将在 1 分钟后保存并关闭。'},ensure_ascii=True,separators=(',',':'))
 WARN_TEN = 'tellraw @a '+json.dumps({'text':'[Server] 服务器将在 10 秒后保存并关闭。'},ensure_ascii=True,separators=(',',':'))
-ALLOWED_COMMANDS = {WARN_ONE, WARN_TEN, 'list', 'save-all', 'stop'}
+# The gateway synchronizes only its owned lobby's validated UUID whitelist.
+ALLOWED_COMMANDS = {WARN_ONE, WARN_TEN, 'list', 'save-all', 'stop', 'whitelist reload'}
 SAFETY_TITLE = '服务器安全策略中心'
 SAFETY_MESSAGE = '服务器正在使用，请等待玩家全部退出后关闭。'
 

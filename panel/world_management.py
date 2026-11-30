@@ -12,6 +12,10 @@ class WorldManagement:
     def __init__(self, manager, shutdowns, action_lock, *, backup_root=WORLD_BACKUP_ROOT):
         self.manager, self.shutdowns, self.action_lock = manager, shutdowns, action_lock
         self.backup_root = Path(backup_root)
+        self.gateways = None
+
+    def _store_entry(self,entry):
+        return (self.gateways.world_entry(entry['id']) if self.gateways else None) or entry
 
     def _stopped(self, entry):
         self.manager.discovery.scan(force=True)
@@ -26,7 +30,7 @@ class WorldManagement:
             entry = self.manager.servers.get(key)
             if entry is None:
                 return 404, {'error':'服务器不存在'}
-            store = WorldStore(entry)
+            store = WorldStore(self._store_entry(entry))
             stopped = self._stopped(entry)
             if store.pending_recovery():
                 if not stopped:
@@ -47,7 +51,8 @@ class WorldManagement:
                 return 404, {'error':'服务器不存在'}
             if action == 'delete' and not actor_id:
                 return 403, {'error':'只有管理员可以删除存档'}
-            store = WorldStore(entry)
+            store_entry=self._store_entry(entry)
+            store = WorldStore(store_entry)
             if action == 'rename':
                 if store.pending_recovery():
                     if not self._stopped(entry):
@@ -57,7 +62,7 @@ class WorldManagement:
                              'snapshot':store.rename(payload['world_id'],payload['name'])}
             if not self._stopped(entry):
                 return 409, {'error':WAIT_MESSAGE}
-            self.manager.validate_server(entry)
+            self.manager.validate_server(store_entry)
             store.recover()
             guard = lambda: self._stopped(entry)
             if action == 'create':
@@ -84,7 +89,7 @@ class WorldManagement:
                     entry = self.manager.servers.get(key)
                     if entry is None:
                         continue
-                    store = WorldStore(entry)
+                    store = WorldStore(self._store_entry(entry))
                     if store.pending_recovery():
                         if self._stopped(entry):
                             store.recover()

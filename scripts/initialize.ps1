@@ -11,6 +11,18 @@ $ip=[Net.IPAddress]::Parse($TailscaleAddress)
 if($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or $ip.GetAddressBytes()[0] -ne 100 -or $ip.GetAddressBytes()[1] -lt 64 -or $ip.GetAddressBytes()[1] -gt 127){throw 'Use the host Tailscale IPv4 address'}
 if(Test-Path -LiteralPath (Join-Path $PanelRoot 'config.json')){throw 'Existing configuration is preserved. Choose an empty install directory.'}
 $source=Join-Path $PSScriptRoot '..\panel'
+$selectorJar=Join-Path $source 'gateway-selector.jar'
+$selectorManifest=Join-Path $source 'gateway-selector.json'
+if(-not (Test-Path -LiteralPath $selectorJar -PathType Leaf) -or -not (Test-Path -LiteralPath $selectorManifest -PathType Leaf)){
+    throw 'Build the trusted selector first: python gateway-selector/build.py --java-home <JDK21>'
+}
+try {
+    $selector=Get-Content -LiteralPath $selectorManifest -Raw | ConvertFrom-Json
+    $selectorHash=(Get-FileHash -LiteralPath $selectorJar -Algorithm SHA256).Hash.ToLowerInvariant()
+    if($selector.schema -ne 1 -or $selector.protocol -ne 1 -or $selector.java_major -ne 21 -or $selector.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $selector.sha256 -ne $selectorHash){throw 'Invalid selector manifest or checksum'}
+} catch {
+    throw 'Selector validation failed. Rebuild with: python gateway-selector/build.py --java-home <JDK21>'
+}
 New-Item -ItemType Directory -Force -Path $PanelRoot,$ServerRoot | Out-Null
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 & icacls.exe $PanelRoot /inheritance:r /grant:r "*${owner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null

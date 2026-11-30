@@ -1,0 +1,21 @@
+#gateway-dialog{box-sizing:border-box;width:min(820px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;border:1px solid #c6cec5;border-radius:14px;padding:26px;background:#fff;color:#20312a;overscroll-behavior:contain;box-shadow:0 16px 60px #0003}
+#gateway-dialog::backdrop{background:#0006}
+.gateway-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:12px}
+.gateway-header h2{margin:0;font-size:22px;line-height:1.4;overflow-wrap:anywhere}
+#gateway-close{flex:0 0 auto;padding:8px 14px;font-size:14px}
+.gateway-help,#gateway-reason,#gateway-loading,#gateway-progress-label{font-size:14px;line-height:1.7;color:#61705e;overflow-wrap:anywhere}
+#gateway-status{font-size:16px;font-weight:600;margin:14px 0 6px}
+#gateway-address-section{padding:12px;background:#f3f6f0;border-radius:8px;margin:14px 0;font-size:14px}
+#gateway-address{display:block;margin-top:5px;font:inherit;font-weight:600;overflow-wrap:anywhere;user-select:all}
+.gateway-toolbar{display:flex;justify-content:flex-end;margin:12px 0}
+.gateway-toolbar button,#gateway-admin-actions button{font-size:14px;padding:9px 12px}
+#gateway-progress{width:100%;height:14px}
+#gateway-plan,#gateway-warnings{font-size:14px;line-height:1.7;overflow-wrap:anywhere;padding-left:20px}
+#gateway-warnings:empty,#gateway-plan:empty{display:none}
+#gateway-validation{font-size:14px;line-height:1.7;color:#735b19;background:#fbf7e8;border:1px solid #e7dec1;border-radius:8px;padding:10px 12px}
+.gateway-world-row{display:flex;justify-content:space-between;gap:14px;align-items:center;padding:12px 0;border-bottom:1px solid #d4dfd1;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.gateway-world-row strong{min-width:0}.gateway-world-row span{flex:0 0 auto;color:#61705e;font-size:13px}
+#gateway-admin-actions{display:flex;flex-wrap:wrap;gap:8px;border-top:1px solid #d4dfd1;margin-top:20px;padding-top:16px}
+#gateway-remove{background:#a92e2e;color:#fff}#gateway-remove:enabled:hover{background:#852323}
+#gateway-admin-actions button:disabled{background:#e4e9e1;color:#61705e}
+@media(max-width:600px){#gateway-dialog{width:calc(100vw - 20px);max-width:calc(100vw - 20px);max-height:calc(100dvh - 20px);padding:18px}.gateway-header h2{font-size:19px}.gateway-header{gap:10px}.gateway-world-row{gap:8px}.gateway-world-row span{max-width:100px;text-align:right}#gateway-admin-actions button{flex:1 1 120px}}

@@ -30,6 +30,8 @@ from remembered_sessions import RememberedSessions
 from server_delete import ServerDeletion, recover_pending
 from world_store import WorldStore, WorldError
 from world_management import WorldManagement
+from gateway_manager import GatewayManager
+from gateway_security import GatewayError
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -301,6 +303,8 @@ class Manager:
             return [self.status(s) for s in self.servers.values()]
 
     def read_logs(self, key):
+        gateway=getattr(self,'gateway',None)
+        if gateway and gateway.enabled(key):return gateway.read_logs(key)
         server = self.servers.get(key)
         if server is None:
             return 404, {'error': '服务器不存在'}
@@ -342,6 +346,17 @@ class Manager:
             return 503, {'error': '日志暂时不可用，请稍后刷新'}
 
     def status(self, server):
+        result=self.original_status(server)
+        gateway=getattr(self,'gateway',None)
+        if gateway:
+            overlay=gateway.public_status(server['id'])
+            if overlay:
+                if gateway.enabled(server['id']) and result['state'] in {'running','starting'}:
+                    overlay=dict(overlay,state='blocked',label='检测到原服务端进程，请先停用入口并在原服处理',can_start=False,can_stop=False)
+                result.update(overlay)
+        return result
+
+    def original_status(self, server):
         group = [s for s in self.servers.values() if s['port'] == server['port']]
         external = self.discovery.scan()
         detected = [s for s in group if s['id'] in external]
@@ -431,6 +446,10 @@ class Manager:
             return None
 
     def launch(self, key):
+        gateway=getattr(self,'gateway',None)
+        if gateway:
+            if gateway.enabled(key):return gateway.launch(key)
+            if gateway.busy(key):return 409,{'error':'正在准备该服务器的独立入口副本，请稍后启动'}
         with self.lock:
             server = self.servers.get(key)
             if server is None:
@@ -508,6 +527,10 @@ class Application:
         self._imports = None
         self.action_lock = threading.RLock()
         self.worlds = WorldManagement(manager, self.shutdowns, self.action_lock)
+        self.gateways = GatewayManager(manager,self.shutdowns,self.action_lock,BASE,
+                                      state_root=manager.state_path.parent/'gateway-state')
+        manager.gateway=self.gateways
+        self.worlds.gateways=self.gateways
         self.lock = threading.RLock()
         self.network = ipaddress.ip_network(config['subnet'])
         self.hosts = {f"{ip}:{config['port']}" for ip in config['bind_addresses']}
@@ -519,7 +542,9 @@ class Application:
                        '/imports.js': ('text/javascript; charset=utf-8', (BASE / 'imports.js').read_bytes()),
                        '/imports.css': ('text/css; charset=utf-8', (BASE / 'imports.css').read_bytes()),
                        '/worlds.js': ('text/javascript; charset=utf-8', (BASE / 'worlds.js').read_bytes()),
-                       '/worlds.css': ('text/css; charset=utf-8', (BASE / 'worlds.css').read_bytes())}
+                       '/worlds.css': ('text/css; charset=utf-8', (BASE / 'worlds.css').read_bytes()),
+                       '/gateways.js': ('text/javascript; charset=utf-8', (BASE / 'gateways.js').read_bytes()),
+                       '/gateways.css': ('text/css; charset=utf-8', (BASE / 'gateways.css').read_bytes())}
 
     @property
     def imports(self):
@@ -531,6 +556,8 @@ class Application:
 
     def delete_server(self, key, actor_id):
         with self.action_lock:
+            if self.gateways.exists(key):
+                return 409,{'error':'请先关闭并备份移除该服的存档入口副本，再删除原服务器'}
             return ServerDeletion(self.manager, self.shutdowns, self.downloads,
                                   BASE/'config.json').delete(key, actor_id)
 
@@ -709,6 +736,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if download_match.group(1) not in self.app.manager.servers:
                 return self.respond(404, {'error': '客户端整合包不存在'})
             return self.app.downloads.serve(self, download_match.group(1), head_only=self.command == 'HEAD')
+        gateway_match = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/gateway', self.path)
+        if gateway_match:
+            session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
+            if not session:return self.respond(401,{'error':'请先登录'})
+            try:
+                payload=self.app.gateways.snapshot(gateway_match.group(1),is_admin=session.get('user',{}).get('role')=='admin')
+            except GatewayError:return self.respond(404,{'error':'入口记录不存在或暂不可用'})
+            except Exception:
+                LOG.exception('Gateway snapshot unavailable')
+                return self.respond(503,{'error':'存档入口状态暂不可用，请稍后重试'})
+            return self.respond(200,payload)
         world_match = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds', self.path)
         if world_match:
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
@@ -734,7 +772,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             clients = {item['id']: item for item in self.app.downloads.public_list()}
             servers=[]
             for server in self.app.manager.snapshot():
-                plan=self.app.shutdowns.snapshot(server['id'])
+                plan=(self.app.gateways.shutdown_snapshot(server['id']) if self.app.gateways.enabled(server['id']) else self.app.shutdowns.snapshot(server['id']))
                 server=dict(server,client=clients.get(server['id']),shutdown=plan)
                 if plan and plan['status'] in {'scheduled','stopping'}:
                     server['can_start']=False
@@ -749,6 +787,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guard(post=True):
             return
+        control_match=re.fullmatch(r'/api/gateway-control/([a-z0-9-]{1,40})/(catalog|ensure|authorize|heartbeat)',self.path)
+        if control_match:
+            try:
+                if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                    return self.respond(403,{'error':'入口控制仅允许本机连接'})
+                lengths=self.headers.get_all('Content-Length',[])
+                if self.headers.get('Transfer-Encoding') or len(lengths)!=1 or not re.fullmatch('[0-9]{1,6}',lengths[0]):
+                    return self.respond(400,{'error':'入口控制请求格式不正确'})
+                size=int(lengths[0])
+                if not 0<size<=65536:return self.respond(413,{'error':'入口控制请求过大'})
+                raw=self.rfile.read(size)
+                if len(raw)!=size:return self.respond(400,{'error':'入口控制请求不完整'})
+                payload=json.loads(raw)
+                code,result=self.app.gateways.control(*control_match.groups(),payload,self.headers,raw,self.client_address[0],self.path)
+                return self.respond(code,result)
+            except (ValueError,KeyError,TypeError):return self.respond(400,{'error':'入口控制请求无效'})
+            except Exception:
+                LOG.exception('Gateway control failed')
+                return self.respond(503,{'error':'入口控制暂不可用'})
         upload_match = re.fullmatch(r'/api/imports/([a-f0-9]{32})/upload', self.path)
         if upload_match:
             # Authenticate before consuming even one byte of an archive upload.
@@ -818,6 +875,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        gateway_action=re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/gateway/(check|prepare|enable|disable|remove)',self.path)
+        if gateway_action:
+            if not self.app.users:return self.respond(403,{'error':'只有管理员可以管理存档入口'})
+            if payload!={}:return self.respond(400,{'error':'入口请求格式不正确'})
+            try:
+                with self.app.users.lock:
+                    actor=self.app.users.get(session.get('user_id'))
+                    if not actor or actor['role']!='admin':return self.respond(403,{'error':'只有管理员可以管理存档入口'})
+                    code,result=self.app.gateways.action(*gateway_action.groups())
+                return self.respond(code,result)
+            except GatewayError as error:return self.respond(409,{'error':str(error)})
+            except Exception:
+                LOG.exception('Gateway action failed')
+                return self.respond(503,{'error':'入口操作未完成，原服务端与原存档保持现状'})
         world_change = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds/(create|switch|rename|delete)', self.path)
         if world_change:
             key, action = world_change.groups()
@@ -955,7 +1026,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.respond(400, {'error': '请求格式不正确'})
             try:
                 with self.app.action_lock:
-                    plan=self.app.shutdowns.snapshot(payload['id'])
+                    plan=(self.app.gateways.shutdown_snapshot(payload['id']) if self.app.gateways.enabled(payload['id']) else self.app.shutdowns.snapshot(payload['id']))
                     if plan and plan['status'] in {'scheduled','stopping'}:
                         return self.respond(409,{'error':'当前有待完成的关服计划'})
                     code, result = self.app.manager.launch(payload['id'])
@@ -967,6 +1038,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if set(payload)!={'id'} or not isinstance(payload['id'],str) or not re.fullmatch('[a-z0-9-]{1,40}',payload['id']):
                 return self.respond(400,{'error':'请求格式不正确'})
             with self.app.action_lock:
+                if self.app.gateways.enabled(payload['id']):
+                    method=self.app.gateways.request_shutdown if self.path=='/api/shutdown' else self.app.gateways.cancel_shutdown
+                    code,result=method(payload['id'])
+                    return self.respond(code,result)
                 operation=self.app.shutdowns.request if self.path=='/api/shutdown' else self.app.shutdowns.cancel
                 code,result=operation(payload['id'])
             return self.respond(code,result)
@@ -1048,6 +1123,7 @@ def main():
         for server in servers:
             threading.Thread(target=server.serve_forever, daemon=True).start()
         threading.Thread(target=app.shutdowns.run,args=(scheduler_stop,),daemon=True).start()
+        threading.Thread(target=app.gateways.run,args=(scheduler_stop,),daemon=True).start()
         LOG.info('Panel ready on configured LAN and loopback addresses')
         threading.Event().wait()
     except BaseException:

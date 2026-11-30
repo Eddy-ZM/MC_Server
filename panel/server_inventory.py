@@ -14,7 +14,7 @@ MAX_PROPERTIES = 1024**2
 MAX_SCRIPT = 256*1024
 MAX_DEPTH = 4
 MAX_DIRECTORIES = 10000
-EXCLUDED = {'world', 'worlds', 'saves', 'playerdata', 'players', 'mods', 'libraries', 'logs',
+EXCLUDED = {'.panel-gateways','world', 'worlds', 'saves', 'playerdata', 'players', 'mods', 'libraries', 'logs',
             'crash-reports', 'runtime', 'runtimes', 'versions', 'cache', '.cache', '.git',
             'node_modules', 'uploads', 'jobs', 'sandbox', 'extracted', 'resourcepacks', 'assets',
             'config', 'defaultconfigs', 'kubejs', 'scripts', 'datapacks', 'verification', 'maintenance'}

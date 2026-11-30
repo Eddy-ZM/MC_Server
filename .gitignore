@@ -10,6 +10,14 @@ worker-config.json
 state.json
 shutdowns.json
 server-delete-pending.json
+gateway-state/
+gateway-removal.json
+.panel-gateways/
+gateway-selector.jar
+gateway-selector.json
+gateway-selector/build/
+gateway-selector/cache/
+gateway-selector/smoke-runs/
 .panel-world*
 panel-world-*/
 inventory-report.json
