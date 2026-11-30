@@ -2,7 +2,15 @@
 
 Windows 上通过 Tailscale 使用的 Minecraft 开服面板。玩家登录后可以启动服务器、查看只读日志、预约一分钟后保存关服，以及下载可导入 CurseForge 的客户端 ZIP。服务端文件仅留在主机，不提供服务端压缩包下载。
 
-© 2026 Ziwen Mu
+© 2026 Ziwen Mu. All rights reserved.
+
+## 使用授权说明
+
+**本项目未开放使用授权，公开仓库不代表开源授权。**
+
+本仓库公开仅用于代码展示与阅读。除 [GitHub 服务条款允许的查看和平台内 Fork 等行为](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository) 外，未经版权所有者事先书面许可，不得使用、部署、修改、复制、再分发本项目代码，或将其用于商业用途。
+
+本声明仅适用于本项目自有代码；第三方依赖及素材遵循各自的许可证。下文的安装、运行和测试说明仅供版权所有者及已获授权者参考。
 
 ## 已实现
 
