@@ -2,6 +2,7 @@
 let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
 let shutdownBusy = false;
 let loginBusy = false, statusTask = null;
+let sessionRestoreVersion = 0;
 let currentUser = null, selectedUser = null, usersVersion = 0, userActionBusy = false;
 let publicUsers = [];
 let deviceViewsVersion = 0;
@@ -452,6 +453,36 @@ async function loadServers() {
   } finally { if (loading) loading.end(token); }
 }
 
+async function restoreSession(foreground = true) {
+  const version = authVersion, restore = ++sessionRestoreVersion;
+  const loading = window.PageLoading, token = foreground && loading ? loading.begin('正在恢复登录…') : null;
+  const active = () => restore === sessionRestoreVersion && version === authVersion;
+  try {
+    const data = await request('/api/session');
+    if (!active()) return;
+    if (!data.user || typeof data.user.id !== 'string' || typeof data.user.username !== 'string' ||
+        !['user', 'admin'].includes(data.user.role) || typeof data.csrf !== 'string' || !data.csrf) {
+      throw new Error('登录会话信息不完整');
+    }
+    csrf = data.csrf; loggedIn(true, data.user); message('');
+    await loadServers();
+  } catch (error) {
+    if (!active()) return;
+    if (error.status === 401) {
+      loggedIn(false); await refreshUsers();
+    } else {
+      const text = '自动登录暂不可用，可选择用户登录或重试。' + error.message;
+      message(text); await refreshUsers();
+      if (active() && loading) loading.fail(text, () => void restoreSession());
+    }
+  } finally {
+    if (loading) {
+      if (token !== null) loading.end(token);
+      if (restore === sessionRestoreVersion) loading.finishBoot();
+    }
+  }
+}
+
 async function startServer(id) {
   const entry = cards.get(id);
   if (launchBusy || shutdownBusy || !authenticated || !entry || !entry.server.can_start) return;
@@ -541,16 +572,18 @@ $('login-form').onsubmit = async event => {
   loginBusy = true;
   const loading = window.PageLoading, token = loading ? loading.begin('正在登录…') : null;
   const button = event.currentTarget.querySelector('button'); button.disabled = true;
-  authVersion++;
-  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value, device: deviceInformation()}); csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
+  const version = ++authVersion;
+  try { const data = await request('/api/login', {username: selectedUser.username, password: $('password').value, device: deviceInformation(), remember: Boolean($('remember-me').checked)}); if (version !== authVersion) return; csrf = data.csrf; $('password').value = ''; message(''); loggedIn(true, data.user); await loadServers(); }
   catch (error) {
+    if (version !== authVersion) return;
     message(error.message);
     if (loading && (error.timeout || !error.status || error.status >= 500)) loading.fail(error.message);
   } finally { loginBusy = false; button.disabled = false; if (loading) loading.end(token); }
 };
 $('logout').onclick = async () => {
-  try { await request('/api/logout', {}); loggedIn(false); void refreshUsers(); message('已退出登录', 5000); }
-  catch (error) { message(error.message); }
+  const version = ++authVersion;
+  try { await request('/api/logout', {}); if (version !== authVersion) return; loggedIn(false); void refreshUsers(); message('已退出登录', 5000); }
+  catch (error) { if (version === authVersion) message(error.message); }
 };
 $('change-user').onclick = () => {
   if (loginBusy) return;
@@ -583,5 +616,4 @@ setInterval(() => { if (!document.hidden) void refreshStatus(); }, 3000);
 setInterval(() => { if (!document.hidden) void refreshLogs(); }, 3000);
 setInterval(() => { if (!document.hidden && authenticated) refreshShutdownCountdown(); }, 1000);
 clearShutdownToast();
-void refreshUsers();
-if (window.PageLoading) window.PageLoading.finishBoot();
+void restoreSession(false);

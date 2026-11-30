@@ -26,6 +26,7 @@ from player_identity import creator_from_logs
 from log_encoding import decode_log_bytes
 from device_binding import DeviceBindings, DeviceBoundError, DeviceLimitError
 from tailscale_devices import TailscaleDevices, DeviceIdentityUnavailable
+from remembered_sessions import RememberedSessions
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -493,6 +494,7 @@ class Application:
             self.users.public_list()
         self.devices = DeviceBindings(config.get('device_bindings_path', BASE/'device-bindings.json')) if self.users and config.get('device_binding_required') else None
         self.device_resolver = TailscaleDevices() if self.devices else None
+        self.remembered = RememberedSessions(config.get('remembered_sessions_path',manager.state_path.parent/'remembered-sessions.json')) if self.users else None
         self.downloads = DownloadCatalog()
         self.shutdowns = ShutdownScheduler(manager,manager.state_path.parent/'shutdowns.json')
         self._imports = None
@@ -530,6 +532,17 @@ class Application:
             now = time.time()
             self.sessions = {k: v for k, v in self.sessions.items() if v['expires'] > now}
             session = self.sessions.get(token)
+            if self.remembered and (session is None or session.get('remembered')):
+                try:
+                    saved = self.remembered.get(token)
+                except (ValueError,OSError):
+                    return None
+                if saved:
+                    if session is None:
+                        session = dict(saved,csrf=secrets.token_urlsafe(32),remembered=True)
+                elif session and session.get('remembered'):
+                    self.sessions.pop(token,None)
+                    return None
             if session and self.users:
                 user = self.users.get(session['user_id'])
                 if user is None:
@@ -542,9 +555,10 @@ class Application:
                             return None
                     except DeviceIdentityUnavailable:
                         return None
+                self.sessions[token] = session
             return session
 
-    def login(self, ip, password, username=None, device=None, user_agent=''):
+    def login(self, ip, password, username=None, device=None, user_agent='', remember=False):
         with self.lock:
             now = time.time()
             user = None
@@ -567,11 +581,17 @@ class Application:
                 identity['browser'] = dict(device or {}, ua=user_agent[:512])
                 self.devices.bind(user, identity)
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-            self.sessions[token] = {'csrf': csrf, 'expires': now + 8 * 3600}
+            if remember and (not user or not identity or not self.remembered):
+                raise ValueError('Remembered login requires a verified device')
+            session = {'csrf': csrf, 'expires': now + (30*24*3600 if remember else 8*3600)}
             if user:
-                self.sessions[token].update(user_id=user['id'], user=user)
+                session.update(user_id=user['id'], user=user)
             if identity:
-                self.sessions[token]['device_key'] = identity['key']
+                session['device_key'] = identity['key']
+            if remember:
+                self.remembered.save(token,{key:session[key] for key in ('user_id','device_key','expires')})
+                session['remembered'] = True
+            self.sessions[token] = session
             return 200, token, csrf
 
 
@@ -627,6 +647,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in self.app.assets:
             kind, data = self.app.assets[self.path]
             return self.respond(200, data, kind)
+        if self.path == '/api/session':
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
+            if not session:
+                return self.respond(401, {'error':'请先登录'})
+            return self.respond(200, {'csrf':session['csrf'],'user':session.get('user')})
         if self.path == '/api/users/devices':
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
             if not session:
@@ -731,14 +756,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(400, {'error': '请求格式不正确'})
         if self.path == '/api/login':
             expected_fields = {'username', 'password'} if self.app.users else {'password'}
-            if (set(payload) not in (expected_fields, expected_fields|{'device'}) or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
+            if (not expected_fields <= set(payload) or set(payload)-expected_fields-{'device','remember'} or
+                    type(payload.get('remember',False)) is not bool or not isinstance(payload.get('password'), str) or len(payload['password']) > 128 or
                     self.app.users and (not isinstance(payload.get('username'), str) or not re.fullmatch(r'[A-Za-z0-9_]{3,16}', payload['username']))):
                 return self.respond(400, {'error': '请求格式不正确'})
             device = payload.get('device', {})
             if not isinstance(device, dict) or set(device)-{'platform','language','timezone','screen_width','screen_height','color_depth','hardware_concurrency','device_memory','max_touch_points'}:
                 return self.respond(400, {'error': '设备信息格式不正确'})
             try:
-                code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''))
+                code, token, csrf = self.app.login(self.client_address[0], payload['password'], payload.get('username'), device, self.headers.get('User-Agent',''), payload.get('remember',False))
             except DeviceBoundError:
                 return self.respond(403, {'code':'device_bound','error':'此设备已绑定其他账号，无法登录；Admin 和 EdwardMu 不受此限制。'})
             except DeviceLimitError:
@@ -746,10 +772,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except DeviceIdentityUnavailable as error:
                 return self.respond(403, {'code':'device_unverified','error':str(error)})
             except (ValueError, OSError):
-                return self.respond(503, {'error':'设备绑定记录暂时无法安全读取或保存，请联系管理员。'})
+                return self.respond(503, {'error':'登录或设备记录暂时无法安全读取或保存，请联系管理员。'})
             if code != 200:
                 return self.respond(code, {'error': '在线会话已满，请稍后重试' if code == 503 else '用户名或密码不正确'})
-            return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict')
+            age = '; Max-Age=2592000' if payload.get('remember') else ''
+            return self.respond(200, {'csrf': csrf, 'user': self.app.sessions[token].get('user')}, cookie=f'__Host-mcstart={token}; Path=/{age}; Secure; HttpOnly; SameSite=Strict')
         session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
         if not session:
             return self.respond(401, {'error': '请先登录'})
@@ -785,6 +812,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if deleted_id:
                     with self.app.lock:
                         self.app.sessions = {key: value for key, value in self.app.sessions.items() if value.get('user_id') != deleted_id}
+                    if self.app.remembered:
+                        self.app.remembered.delete_user(deleted_id)
                 return self.respond(code, result)
             except ValueError as error:
                 return self.respond(400, {'error': str(error)})
@@ -834,6 +863,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             from http.cookies import SimpleCookie
             cookie = SimpleCookie(self.headers['Cookie'])
             with self.app.lock:
+                if self.app.remembered:
+                    try:
+                        self.app.remembered.delete(cookie['__Host-mcstart'].value)
+                    except (ValueError,OSError):
+                        return self.respond(503, {'error':'退出登录暂时失败，请重试。'})
                 self.app.sessions.pop(cookie['__Host-mcstart'].value, None)
             return self.respond(200, {}, cookie='__Host-mcstart=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict')
         self.respond(404, {'error': '操作不存在'})

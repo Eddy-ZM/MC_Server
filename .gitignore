@@ -5,6 +5,7 @@ vendor/
 config.json
 users.json
 device-bindings.json
+remembered-sessions.json
 worker-config.json
 state.json
 shutdowns.json

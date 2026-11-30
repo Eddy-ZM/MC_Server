@@ -27,7 +27,7 @@ class Element {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const response = (data, status = 200) => ({ok: status < 400, status, json: async () => data});
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return {promise, resolve, reject}; }
-function makeEnvironment(login = true, browser = {}) {
+function makeEnvironment(login = true, browser = {}, options = {}) {
   const elements = new Map(), events = new Map(), timers = new Map(), intervals = [], calls = [], confirms = [];
   const server = (id, can = true, state = 'stopped') => ({id, name: id === 'first' ? 'First Server' : 'Second Server', port: 25565, state, label: state === 'ended' ? '已结束' : state, can_start: can});
   const env = {calls, confirms, timers, intervals, events, server, confirmValue: true, devices:[],user:{id:'player',username:'Player',role:'user'}, users:[{id:'player',username:'Player'}], servers: [server('first'), server('second')], routes: new Map()};
@@ -41,6 +41,7 @@ function makeEnvironment(login = true, browser = {}) {
     fetch: async (url, options) => {
       calls.push({url, options});
       if (env.routes.has(url)) return env.routes.get(url)(options);
+      if (url === '/api/session') return typeof env.sessionReply === 'function' ? env.sessionReply(options) : response({error:'请先登录'},401);
       if (url === '/api/users') return response({users: env.users});
       if (url === '/api/users/devices') return response({devices:env.devices,max_devices:2});
       if (url === '/api/status') return response({csrf: 'csrf-fixture', servers: env.servers,user:env.user});
@@ -50,8 +51,9 @@ function makeEnvironment(login = true, browser = {}) {
       if (url === '/api/logout') return response({});
       throw new Error('Unexpected endpoint: ' + url);
     }});
+  env.sessionReply = options.sessionReply;
   vm.runInContext(source, context, {filename: 'app.js'});
-  if (login) vm.runInContext('loggedIn(true); void refreshStatus();', context);
+  if (login) vm.runInContext('authVersion++; loggedIn(true); void refreshStatus();', context);
   env.context = context; env.$ = id => document.getElementById(id); env.get = expression => vm.runInContext(expression, context);
   env.fireTimeout = () => { const timer = [...timers.values()].find(item => item.milliseconds === 10000); assert.ok(timer, 'Missing 10-second request timeout'); timer.callback(); };
   return env;
@@ -77,7 +79,8 @@ function deviceRecord(user='player',overrides={}){
     const env = makeEnvironment(false); await settle();
     for (const tick of env.intervals) tick();
     env.events.get('visibilitychange')(); await env.context.refreshStatus(true); await settle();
-    assert.equal(env.calls.filter(call=>call.url!=='/api/users').length, 0);
+    assert.equal(env.calls.filter(call=>!['/api/users','/api/session'].includes(call.url)).length, 0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1);
     assert.equal(env.calls.filter(call=>call.url==='/api/users').length,1);
     env.$('user-list').children[0].onclick();
     await env.$('login-form').onsubmit({preventDefault(){}, currentTarget:env.$('login-form')});
@@ -101,6 +104,56 @@ function deviceRecord(user='player',overrides={}){
     assert.equal(body.username,'Player');assert.equal(body.password,'typed-fixture-password');assert.equal(typeof body.device,'object');
     assert.equal(env.$('password').value,'');assert.equal(env.$('current-user').textContent,'Player');
     assert.equal(env.$('user-admin').hidden,true);
+  });
+  await test('remember checkbox defaults to thirty days and login sends the exact selected boolean',async()=>{
+    assert.match(html,/id="remember-me"[^>]*checked/);assert.ok(html.includes('记住我（30 天）'));
+    for(const remember of [true,false]){
+      const env=makeEnvironment(false);await settle();env.$('user-list').children[0].onclick();env.$('remember-me').checked=remember;
+      await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+      const body=JSON.parse(env.calls.find(call=>call.url==='/api/login').options.body);assert.equal(body.remember,remember);assert.equal(typeof body.remember,'boolean');
+    }
+    assert.ok(!/localStorage|sessionStorage/.test(source),'Never retain browser passwords or session credentials in JS storage');
+  });
+  await test('remembered session restores once and loads status automatically without a password POST',async()=>{
+    const user={id:'remembered',username:'Remembered User',role:'user'};
+    const env=makeEnvironment(false,{}, {sessionReply:()=>response({csrf:'remembered-csrf',user})});await settle();
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/status').length,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users').length,0);
+    assert.equal(env.$('login').hidden,true);assert.equal(env.$('password').value,'');
+  });
+  await test('expired remembered session opens chooser once and never polls status while signed out',async()=>{
+    const env=makeEnvironment(false);await settle();
+    for(const tick of env.intervals)tick();env.events.get('visibilitychange')();await settle();
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users').length,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/status'||call.url==='/api/login').length,0);
+    assert.equal(env.$('login').hidden,false);assert.equal(env.$('user-picker').hidden,false);
+  });
+  await test('session failure leaves password login usable and can be manually retried without replaying POST',async()=>{
+    const env=makeEnvironment(false,{}, {sessionReply:()=>response({error:'fixture session unavailable'},503)});await settle();
+    assert.ok(env.$('message').textContent.includes('自动登录暂不可用'));
+    assert.equal(env.$('user-list').children.length,1);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    env.$('user-list').children[0].onclick();await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+    assert.equal(env.calls.filter(call=>call.url==='/api/login').length,1);assert.equal(env.$('login').hidden,true);
+    const retry=makeEnvironment(false,{}, {sessionReply:()=>response({error:'fixture unavailable'},500)});await settle();
+    retry.routes.set('/api/session',()=>response({csrf:'retried-csrf',user:{id:'player',username:'Player',role:'user'}}));await retry.context.restoreSession();
+    assert.equal(retry.calls.filter(call=>call.url==='/api/session').length,2);assert.equal(retry.calls.filter(call=>call.url==='/api/login').length,0);
+    assert.equal(retry.$('login').hidden,true);
+  });
+  await test('stale remembered-session responses cannot replace a newer login or restore after logout',async()=>{
+    for(const action of ['login','logout']){
+      const pending=deferred(),env=makeEnvironment(false,{}, {sessionReply:()=>pending.promise});
+      if(action==='login'){
+        await env.context.refreshUsers();env.$('user-list').children[0].onclick();
+        await env.$('login-form').onsubmit({preventDefault(){},currentTarget:env.$('login-form')});
+      }else await env.$('logout').onclick();
+      pending.resolve(response({csrf:'stale-csrf',user:{id:'old',username:'Stale Admin',role:'admin'}}));await settle();
+      assert.equal(env.$('current-user').textContent.includes('Stale Admin'),false);
+      assert.equal(env.$('login').hidden,action==='login');
+      assert.equal(env.calls.filter(call=>call.url==='/api/status').length,action==='login'?1:0);
+    }
   });
   await test('login sends only bounded basic device fields and never supplies a client-side User-Agent',async()=>{
     const env=makeEnvironment(false,{navigator:{platform:'Win32',language:'zh-CN',hardwareConcurrency:16,deviceMemory:0.5,maxTouchPoints:0},screen:{width:1920,height:1080,colorDepth:24},Intl:{DateTimeFormat:()=>({resolvedOptions:()=>({timeZone:'Europe/London'})})}});await settle();

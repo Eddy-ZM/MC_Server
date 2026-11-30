@@ -56,7 +56,7 @@ class Element {
   set innerHTML(value) { throw new Error('Loading UI must render text without HTML injection'); }
 }
 
-function environment(integrated = false) {
+function environment(integrated = false, options = {}) {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   const source = fs.readFileSync(path.join(root, 'loading.js'), 'utf8');
   const htmlIds = [...html.matchAll(/\bid=["']([^"']+)["']/g)].map(match => match[1]);
@@ -92,10 +92,11 @@ function environment(integrated = false) {
     clearTimeout(id) { timers.delete(id); },
     setInterval(callback, delay) { const id = ++sequence; intervals.set(id, {callback, delay}); return id; },
     clearInterval(id) { intervals.delete(id); },
-    fetch(url, options) {
-      requests++; calls.push({url, options});
+    fetch(url, requestOptions) {
+      requests++; calls.push({url, options:requestOptions});
       if (!integrated) throw new Error('Loading UI must not send network requests');
-      if (routes.has(url)) return routes.get(url)(options);
+      if (routes.has(url)) return routes.get(url)(requestOptions);
+      if (url === '/api/session') return options.sessionReply ? options.sessionReply(requestOptions) : Promise.resolve(response({error:'请先登录'},401));
       if (url === '/api/users') return Promise.resolve(response({users:[{id:'player',username:'Player'}]}));
       if (url === '/api/login') return Promise.resolve(response({csrf: 'fixture-csrf',user:{id:'player',username:'Player',role:'user'}}));
       if (url === '/api/status') return Promise.resolve(response({csrf: 'fixture-csrf', servers: [],user:{id:'player',username:'Player',role:'user'}}));
@@ -272,11 +273,28 @@ test('loading messages render literal text and module creates no fetch or pollin
   async function integration(name, run) { await run(); passed++; console.log('PASS: ' + name); }
 
   await integration('app completes boot and anonymous timers never request status or show loading', async () => {
-    const env = environment(true); released(env);
+    const env = environment(true); visible(env); await settle(); released(env);
     for (const timer of env.intervals.values()) timer.callback();
     env.events.get('visibilitychange')(); await settle();
-    assert.equal(env.calls.filter(call=>call.url!=='/api/users').length, 0);
+    assert.equal(env.calls.filter(call=>!['/api/users','/api/session'].includes(call.url)).length, 0);
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1);
     assert.equal(env.calls.filter(call=>call.url==='/api/users').length,1); released(env);
+  });
+  await integration('remembered session keeps boot loading visible until automatic server status finishes',async()=>{
+    const user={id:'remembered',username:'Remembered',role:'user'},pending=deferred();
+    const env=environment(true,{sessionReply:()=>Promise.resolve(response({csrf:'remembered-csrf',user}))});
+    env.routes.set('/api/status',()=>pending.promise);visible(env);await settle();visible(env);
+    assert.equal(env.calls.filter(call=>call.url==='/api/status').length,1);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    pending.resolve(response({csrf:'remembered-csrf',servers:[],user}));await settle();released(env);
+  });
+  await integration('session restore failure offers manual retry and returns to usable password login',async()=>{
+    const env=environment(true,{sessionReply:()=>Promise.resolve(response({error:'fixture restore failed'},503))});await settle();failed(env);
+    assert.equal(env.$('user-list').children.length,1);assert.equal(env.calls.filter(call=>call.options.method==='POST').length,0);
+    env.routes.set('/api/session',()=>Promise.resolve(response({error:'expired'},401)));
+    env.$('loading-retry').click();await settle();released(env);
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,2);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+    await env.selectUser();await env.submit();released(env);
+    const body=JSON.parse(env.calls.find(call=>call.url==='/api/login').options.body);assert.equal(typeof body.remember,'boolean');
   });
 
   await integration('deferred login displays loading, prevents duplicate POST, and waits for server status', async () => {
