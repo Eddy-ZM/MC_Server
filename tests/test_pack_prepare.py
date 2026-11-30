@@ -30,6 +30,9 @@ class PrepareTests(unittest.TestCase):
         self.cache=self.root/'cache'
         self.cache.mkdir()
         self.notify=Mock()
+        # Resource policy is tested explicitly below. Other download fixtures
+        # must not depend on the host/CI runner's free disk space.
+        self.enterContext(patch.object(prepare.shutil,'disk_usage',return_value=Mock(free=100*1024**3)))
 
     def file(self,name,value):
         path=self.root/name
@@ -65,6 +68,14 @@ class PrepareTests(unittest.TestCase):
                     'file:///D:/secret','https://cdn.modrinth.com/\r\nheader','https://cdn.modrinth.com\\@evil.invalid/a'):
             with self.subTest(url=url):
                 with self.assertRaises(PackError):prepare.checked_url(url)
+
+    def test_low_disk_space_stops_before_network_or_partial_download(self):
+        path=self.cache/'dependency.jar'
+        with patch.object(prepare.shutil,'disk_usage',return_value=Mock(free=1024)),patch.object(prepare.urllib.request,'build_opener') as network:
+            with self.assertRaises(PackError):prepare.fetch('https://cdn.modrinth.com/example.jar',path)
+        network.assert_not_called()
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_name(path.name+'.download').exists())
 
     def test_redirect_rejects_nonofficial_target(self):
         handler=prepare.OfficialRedirects()
