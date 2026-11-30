@@ -116,16 +116,24 @@ public final class LoopbackRelaySelfTest {
             try (LoopbackRelay restarted=new LoopbackRelay(echo.target(),2,warnings::add)) {
                 require(Arrays.equals(response("127.0.0.1",port,payload),expected(payload)),"same local game port must be reusable immediately after shutdown");
             }
-            try (ServerSocket occupied=new ServerSocket()) {
-                occupied.setReuseAddress(true);occupied.bind(new InetSocketAddress("127.0.0.1",port));
-                int before=warnings.size();
-                try (LoopbackRelay partial=new LoopbackRelay(echo.target(),2,warnings::add)) {
-                    require(warnings.size()>before,"loopback bind collision must produce a warning");
-                    require(!occupied.isClosed(),"bind failure must not close another process's listener");
+            // Keep collision setup independent of sockets that have just moved
+            // through Windows TCP teardown/TIME_WAIT. The original Echo still
+            // owns its port, so this second ephemeral target must be distinct.
+            // No relay has used the collision port before occupied binds it.
+            try (Echo collisionEcho=new Echo()) {
+                int collisionPort=collisionEcho.target().getPort();
+                require(collisionPort!=port,"collision fixture must use a separate fresh port");
+                try (ServerSocket occupied=new ServerSocket()) {
+                    occupied.setReuseAddress(true);occupied.bind(new InetSocketAddress("127.0.0.1",collisionPort));
+                    int before=warnings.size();
+                    try (LoopbackRelay partial=new LoopbackRelay(collisionEcho.target(),2,warnings::add)) {
+                        require(warnings.size()>before,"loopback bind collision must produce a warning");
+                        require(!occupied.isClosed(),"bind failure must not close another process's listener");
+                    }
                 }
-            }
-            try (LoopbackRelay afterConflict=new LoopbackRelay(echo.target(),2,warnings::add)) {
-                require(Arrays.equals(response("127.0.0.1",port,new byte[0]),TRAILER),"failed listener setup must not leak the port");
+                try (LoopbackRelay afterConflict=new LoopbackRelay(collisionEcho.target(),2,warnings::add)) {
+                    require(Arrays.equals(response("127.0.0.1",collisionPort,new byte[0]),TRAILER),"failed listener setup must not leak the port");
+                }
             }
         }
         System.out.println("PASS: "+checks+" localhost relay socket checks; no Minecraft or production endpoints");

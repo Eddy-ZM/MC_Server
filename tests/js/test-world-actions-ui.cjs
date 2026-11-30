@@ -90,6 +90,16 @@ async function ready(admin=false){
   clickRename(e);input(e).value='保留草稿';await save(e);assert.equal(posts(e).length,1);
   assert.equal(input(e).value,'保留草稿');assert.equal(row(e).children[4].hidden,false);assert.match(row(e).children[0].textContent,/新世界/);assert.equal(e.$('notice-text').textContent,'名称保存失败');
  });
+ await test('five polls keep a rename draft focused and selected even when another world changes',async()=>{
+  const e=await ready(true);clickRename(e);const field=input(e),card=row(e),list=e.$('world-list');field.value='尚未提交的新名称';field.oninput();field.setSelectionRange(1,4,'forward');field.focus();list.scrollTop=203;
+  for(let index=0;index<5;index++){e.data.worlds[0].participants=[{name:'Player'+index}];await e.panel.refresh();assert.equal(row(e),card);assert.equal(input(e),field);assert.equal(field.disabled,false);}
+  assert.equal(field.value,'尚未提交的新名称');assert.equal(e.document.activeElement,field);assert.deepEqual([field.selectionStart,field.selectionEnd,field.selectionDirection],[1,4,'forward']);assert.equal(list.scrollTop,203);
+  e.data.can_rename=false;await e.panel.refresh();assert.equal(tools(e)[2].disabled,true);assert.equal(field.value,'尚未提交的新名称');await save(e);assert.equal(posts(e).length,0);
+ });
+ await test('removing the edited world ends its editor without restoring deleted rows',async()=>{
+  const e=await ready(true);clickRename(e);input(e).value='draft';input(e).focus();e.data.worlds=e.data.worlds.slice(0,1);await e.panel.refresh();
+  assert.equal(e.$('world-list').children.length,1);assert.equal(e.document.activeElement,null);assert.equal(e.$('world-create').disabled,false);
+ });
  await test('delete failure keeps the world and restores buttons after refreshing permissions',async()=>{
   const e=await ready(true);e.route=(url,body)=>{if(body){const error=new Error('备份暂不可用');error.status=503;throw error;}return structuredClone(e.data);};
   await remove(e);assert.equal(e.$('world-list').children.length,2);assert.equal(posts(e).length,1);assert.equal(tools(e)[1].textContent,'删除');assert.equal(e.$('notice-text').textContent,'备份暂不可用');

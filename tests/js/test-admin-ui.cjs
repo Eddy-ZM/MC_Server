@@ -10,6 +10,7 @@ class Element{
  showModal(){this.open=true;}
  close(){const was=this.open;this.open=false;if(was&&this.onclose)this.onclose();}
  setAttribute(name,value){this[name]=value;if(name==='data-maintenance-entry')this.dataset.maintenanceEntry=String(value);}
+ getAttribute(name){if(name==='data-maintenance-entry')return this.dataset.maintenanceEntry??null;return Object.hasOwn(this,name)?String(this[name]):null;}
  removeAttribute(name){delete this[name];if(name==='data-maintenance-entry')delete this.dataset.maintenanceEntry;}
  focus(){}
  set innerHTML(value){throw new Error('HTML injection '+value);}
@@ -52,7 +53,79 @@ function environment(main=false,options={}){
  e.loginMain=async(role='admin')=>{await settle();e.user={...e.user,role};context.mainUser=e.user;vm.runInContext('authVersion++; loggedIn(true, mainUser);',context);await context.refreshStatus(true);await settle();};
  return e;
 }
-module.exports={environment,settle,deferred};
+// Optional real-browser verification. All network is aborted; requests below
+// are in-memory fixtures. This executes the actual three-second timer callbacks
+// against real DOM/MutationObserver, including while responses remain pending.
+async function browserModalStability(kind='admin'){
+ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright'),browser=await chromium.launch({headless:true,
+  ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1280,height:720}});await page.route('**/*',route=>route.abort());
+  await page.setContent(file('index.html').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/<link\b[^>]*>/gi,''));
+  for(const css of ['style.css','admin.css','gateways.css','minecraft-theme.css'])await page.addStyleTag({content:file(css)});
+  await page.addStyleTag({content:'dialog[open]{max-height:350px!important;overflow:auto!important}'});
+  await page.evaluate(()=>{
+   document.getElementById('page-loading').hidden=true;document.getElementById('page-content').removeAttribute('inert');
+   const native=window.setTimeout.bind(window);window.__pollTimers=new Map();let serial=0;
+   window.setTimeout=(callback,delay,...args)=>{if(delay!==3000)return native(callback,delay,...args);const id=-(++serial);window.__pollTimers.set(id,()=>callback(...args));return id;};
+   const clear=window.clearTimeout.bind(window);window.clearTimeout=id=>{window.__pollTimers.delete(id);clear(id);};
+   window.__tick=()=>{const values=[...window.__pollTimers.values()];window.__pollTimers.clear();for(const callback of values)callback();};
+   window.__hold=false;window.__pending=[];window.__calls=0;window.confirm=()=>true;
+  });
+  await page.addScriptTag({content:file('notifications.js')});await page.addScriptTag({content:file(kind==='admin'?'admin.js':'gateways.js')});
+  await page.evaluate(kind=>{
+   window.__kind=kind;window.__servers=[{id:'first',name:'测试整合包',state:'stopped',can_start:true,can_stop:false}];
+   window.__data=kind==='admin'?{maintenance:{enabled:false,is_admin:true},'import-policy':{enabled:true,is_admin:true}}:
+    {id:'first',status:'prepared',enabled:false,public_address:'100.100.100.100:25565',is_admin:true,can_prepare:false,can_enable:true,can_disable:false,can_remove:false,reason:'',runtime_verified:false,
+     plan:{minecraft:'1.20.1',loader:'forge',forwarding_mode:'legacy',components:[{name:'Velocity',version:'fixture'}],warnings:['正版客户端仍需验收']},worlds:[{id:'1',number:1,name:'保留存档',state:'stopped',players:0}]};
+   window.__request=async(url,body)=>{window.__calls++;const value=kind==='admin'?window.__data[url.split('/').pop()]:window.__data;
+    if(body!==undefined){if(kind==='admin')value.enabled=body.enabled;return structuredClone(value);}
+    const copy=structuredClone(value);if(window.__hold)return new Promise(resolve=>window.__pending.push(()=>resolve(copy)));return copy;};
+   window.__panel=kind==='admin'?window.AdminPanel:window.GatewayPanel;window.__panel.configure({request:window.__request});
+   window.__panel.setAuthenticated(true,'fixture-admin','admin');if(kind==='gateway')window.__panel.setServers(window.__servers);
+   window.__panel.open(kind==='gateway'?'first':undefined);
+  },kind);
+  await page.waitForFunction(()=>window.__pollTimers.size===1);
+  await page.evaluate(kind=>{
+   const dialog=document.getElementById(kind+'-dialog'),draft=document.createElement('input'),spacer=document.createElement('div');
+   draft.id='browser-unsubmitted-draft';draft.value='尚未提交的输入';dialog.append(draft);spacer.style.height='1800px';dialog.append(spacer);
+   draft.focus({preventScroll:true});draft.setSelectionRange(2,5);dialog.scrollTop=90;
+   window.__nodes=[...dialog.querySelectorAll('*')];window.__originalFocus=draft;window.__originalScroll=dialog.scrollTop;
+   window.__mutations=[];window.__observer=new MutationObserver(records=>window.__mutations.push(...records.map(record=>({type:record.type,id:record.target.id||record.target.parentElement?.id,attribute:record.attributeName}))));
+   window.__observer.observe(dialog,{subtree:true,attributes:true,characterData:true,childList:true});
+  },kind);
+  for(let index=0;index<8;index++){
+   await page.evaluate(()=>{window.__tick();window.__panel.setAuthenticated(true,'fixture-admin','admin');if(window.__kind==='gateway')window.__panel.setServers(window.__servers);});
+   await page.waitForFunction(()=>window.__pollTimers.size===1);
+  }
+  const steady=await page.evaluate(()=>{
+   const dialog=document.getElementById(window.__kind+'-dialog'),draft=document.getElementById('browser-unsubmitted-draft');
+   return{mutation_count:window.__mutations.length,records:window.__mutations.slice(0,8),focus:document.activeElement===window.__originalFocus,scroll:dialog.scrollTop===window.__originalScroll,
+    draft:draft.value==='尚未提交的输入'&&draft.selectionStart===2&&draft.selectionEnd===5,nodes:window.__nodes.every((node,index)=>dialog.querySelectorAll('*')[index]===node),calls:window.__calls};
+  });
+  assert.equal(steady.mutation_count,0,JSON.stringify(steady));assert(steady.focus&&steady.scroll&&steady.draft&&steady.nodes,JSON.stringify(steady));
+  await page.evaluate(()=>{window.__hold=true;window.__tick();});await page.waitForFunction(()=>window.__pending.length>0);
+  const slow=await page.evaluate(()=>({loading:document.getElementById(window.__kind+'-loading').hidden,
+   action:document.getElementById(window.__kind==='admin'?'admin-maintenance-toggle':'gateway-enable').disabled,
+   mutations:window.__mutations.length,focus:document.activeElement===window.__originalFocus}));
+  assert.equal(slow.loading,true);assert.equal(slow.action,false);assert.equal(slow.mutations,0);assert.equal(slow.focus,true);
+  await page.evaluate(()=>{window.__hold=false;for(const resolve of window.__pending.splice(0))resolve();});await page.waitForFunction(()=>window.__pollTimers.size===1);
+  assert.equal(await page.evaluate(()=>window.__mutations.length),0);
+  await page.evaluate(()=>{if(window.__kind==='admin')window.__data.maintenance.enabled=true;else{window.__data.status='preparing';window.__data.progress={stage:'copying',message:'正在复制',percent:37.5};}window.__tick();});
+  await page.waitForFunction(()=>window.__pollTimers.size===1);
+  const changed=await page.evaluate(()=>({records:window.__mutations.length,updated:window.__kind==='admin'?document.getElementById('admin-maintenance-status').textContent.includes('已开启'):
+   document.getElementById('gateway-progress').value===37.5&&!document.getElementById('gateway-progress-section').hidden,
+   focus:document.activeElement===window.__originalFocus,scroll:document.getElementById(window.__kind+'-dialog').scrollTop===window.__originalScroll}));
+  assert(changed.records>0&&changed.updated&&changed.focus&&changed.scroll,JSON.stringify(changed));
+  await page.evaluate(()=>{window.__mutations=[];});
+  for(let index=0;index<4;index++){await page.evaluate(()=>window.__tick());await page.waitForFunction(()=>window.__pollTimers.size===1);}
+  const repeated=await page.evaluate(()=>window.__mutations.length);assert.equal(repeated,0);
+  const result={modal:kind,real_chromium:true,actual_timer_cycles:14,unchanged_mutations:steady.mutation_count,slow_read_mutations:slow.mutations,
+   same_progress_mutations:repeated,preserved_focus_scroll_draft_nodes:true,changed_data_updated:true,production_requests:0};
+  console.log('BROWSER '+JSON.stringify(result));return result;
+ }finally{await browser.close();}
+}
+module.exports={environment,settle,deferred,browserModalStability};
 if(require.main===module)(async()=>{
  let passed=0;const test=async(name,run)=>{await run();passed++;console.log('PASS: '+name);};
  await test('anonymous and ordinary users cannot open or invoke maintenance handlers',async()=>{for(const role of [null,'user']){const e=environment();if(role)await e.login(role);await e.open();await e.click();assert.equal(e.$('admin-open').hidden,true);assert.equal(e.$('admin-dialog').open,false);assert.equal(e.calls.length,0);}});
@@ -62,6 +135,41 @@ if(require.main===module)(async()=>{
  await test('confirmed enable sends only exact boolean and shows a five second result',async()=>{const e=environment();await e.login();await e.open();await e.click();assert.deepEqual(JSON.parse(JSON.stringify(e.posts()[0].body)),{enabled:true});assert.equal(e.$('admin-maintenance-status').textContent,'当前状态：维护模式已开启');assert.equal(e.$('admin-maintenance-toggle').textContent,'关闭维护模式');assert.equal(e.$('notice-banner').dataset.kind,'success');await e.advance(5000);assert.equal(e.$('notice-banner').hidden,true);assert.equal(e.posts().length,1);});
  await test('disabling preserves a boolean false and never automatically enables maintenance',async()=>{const e=environment();e.data.enabled=true;await e.login();await e.open();await e.click();assert.deepEqual(JSON.parse(JSON.stringify(e.posts()[0].body)),{enabled:false});assert.equal(e.confirmations.length,0);assert.equal(e.data.enabled,false);});
  await test('background reads only occur while the administration dialog is open',async()=>{const e=environment();await e.login();await e.open();await e.advance(3000);assert.equal(e.calls.length,4);e.panel.close();const before=e.calls.length;await e.advance(9000);assert.equal(e.calls.length,before);assert.equal(e.timers.size,0);assert.equal(e.$('admin-maintenance-status').textContent,'尚未读取维护状态');});
+ await test('initial admin reads show loading but later slow polls preserve enabled controls',async()=>{
+  const e=environment(),first=deferred();e.route=()=>first.promise;await e.login();e.panel.open();
+  assert.equal(e.$('admin-loading').hidden,false);assert.equal(e.$('admin-maintenance-toggle').disabled,true);
+  first.resolve({enabled:false,is_admin:true});await settle();
+  const pending=deferred();e.route=()=>pending.promise;await e.advance(3000);
+  assert.equal(e.$('admin-loading').hidden,true);assert.equal(e.$('admin-maintenance-toggle').disabled,false);
+  assert.equal(e.$('admin-import-toggle').disabled,false);assert.equal(e.$('admin-refresh').disabled,false);
+  await e.panel.refresh();assert.equal(e.calls.length,4);pending.resolve({enabled:false,is_admin:true});await settle();
+ });
+ await test('identical admin polls and repeated role updates write no unchanged DOM properties',async()=>{
+  const e=environment();await e.login();await e.open();const writes=[];
+  for(const id of ['admin-open','admin-loading','admin-refresh','admin-maintenance-status','admin-import-status','admin-maintenance-toggle','admin-import-toggle']){
+   const node=e.$(id);for(const property of ['hidden','disabled','textContent']){let value=node[property];Object.defineProperty(node,property,{configurable:true,get:()=>value,set:next=>{writes.push(id+':'+property);value=next;}});}
+   node.dataset=new Proxy(node.dataset,{set(target,key,value){writes.push(id+':data-'+String(key));target[key]=value;return true;}});
+  }
+  e.$('admin-dialog').scrollTop=120;
+  for(let i=0;i<4;i++){await e.advance(3000);e.panel.setAuthenticated(true,'account','admin');}
+  assert.deepEqual(writes,[]);assert.equal(e.$('admin-dialog').scrollTop,120);assert.equal(e.calls.length,10);
+ });
+ await test('admin mutation supersedes an in-flight poll and ignores the old state',async()=>{
+  const e=environment();await e.login();await e.open();const pending=deferred();let held=false;
+  e.route=(url,body)=>{const state=url.endsWith('import-policy')?e.importPolicy:e.data;if(body){state.enabled=body.enabled;return structuredClone(state);}if(url.endsWith('maintenance')&&!held){held=true;return pending.promise;}return structuredClone(state);};
+  await e.advance(3000);await e.click();assert.equal(e.posts().length,1);assert.equal(e.$('admin-maintenance-status').textContent,'当前状态：维护模式已开启');
+  pending.resolve({enabled:false,is_admin:true});await settle();assert.equal(e.$('admin-maintenance-status').textContent,'当前状态：维护模式已开启');
+ });
+ await test('a failed background read withdraws only its authority without reintroducing loading pulses',async()=>{
+  const e=environment();await e.login();await e.open();e.route=url=>{if(url.endsWith('/maintenance'))throw new Error('temporary failure');return structuredClone(e.importPolicy);};
+  await e.advance(3000);assert.equal(e.$('admin-loading').hidden,true);assert.equal(e.$('admin-maintenance-toggle').disabled,true);assert.equal(e.$('admin-import-toggle').disabled,false);
+  const pending=deferred();e.route=()=>pending.promise;await e.advance(3000);assert.equal(e.$('admin-loading').hidden,true);assert.equal(e.$('admin-import-toggle').disabled,false);
+  pending.resolve({enabled:false,is_admin:true});await settle();
+ });
+ await test('explicit admin refresh retains foreground busy feedback',async()=>{
+  const e=environment();await e.login();await e.open();const pending=deferred();e.route=()=>pending.promise;e.$('admin-refresh').onclick();
+  assert.equal(e.$('admin-loading').hidden,false);assert.equal(e.$('admin-maintenance-toggle').disabled,true);pending.resolve({enabled:false,is_admin:true});await settle();assert.equal(e.$('admin-loading').hidden,true);
+ });
  await test('pending reads and mutations prevent duplicate or automatic submissions',async()=>{const e=environment();await e.login();await e.open();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);const task=e.click();assert.equal(e.$('admin-maintenance-toggle').disabled,true);assert.equal(e.$('admin-maintenance-toggle').textContent,'正在保存…');await e.click();await e.panel.refresh();await e.advance(6000);assert.equal(e.posts().length,1);e.data.enabled=true;pending.resolve({...e.data});await task;assert.equal(e.$('admin-maintenance-toggle').disabled,false);});
  await test('malformed state or missing backend authority disables changes',async()=>{for(const change of [{enabled:'false'},{is_admin:false},{is_admin:undefined}]){const e=environment();Object.assign(e.data,change);await e.login();await e.open();assert.equal(e.$('admin-maintenance-toggle').disabled,true);await e.click();assert.equal(e.posts().length,0);assert.equal(e.$('notice-banner').dataset.kind,'error');}});
  await test('demotion and logout immediately close administration and prevent stale handlers',async()=>{for(const loggedIn of [true,false]){const e=environment();await e.login();await e.open();e.panel.setAuthenticated(loggedIn,loggedIn?'account':null,'user');assert.equal(e.$('admin-dialog').open,false);assert.equal(e.$('admin-open').hidden,true);await e.click();await e.advance(6000);assert.equal(e.posts().length,0);assert.equal(e.calls.length,2);}});
@@ -121,5 +229,6 @@ if(require.main===module)(async()=>{
  await test('an administrator enabling maintenance remembers the state for logout even before another session probe',async()=>{const e=environment(true,{pathname:'/admin'});await e.loginMain();await e.open();await e.click();assert.equal(vm.runInContext('adminEntryMaintenanceEnabled',e.context),true);assert.equal(e.$('admin-maintenance-notice').hidden,true);vm.runInContext('loggedIn(false)',e.context);assert.equal(e.$('admin-maintenance-notice').hidden,false);});
  await test('HTML announcement remains outside the inert loading content with the exact maintained message',async()=>{const html=file('index.html'),css=file('admin.css');assert(html.indexOf('id="admin-maintenance-notice" hidden')<html.indexOf('id="page-loading"'));assert(html.indexOf('id="admin-maintenance-notice" hidden')<html.indexOf('id="page-content"'));assert.match(html,/<h2 id="admin-maintenance-heading">网站正在维护<\/h2><p>Your request has been received\. The website is undergoing routine maintenance\. Please try again later\.<\/p>/);assert.match(css,/body\[data-maintenance-entry="true"\] #page-loading\{display:none!important\}/);});
  await test('HTML loads administration before app and exposes an accessible dialog and administrator entrance',async()=>{const html=file('index.html');assert(html.indexOf('/admin.js')<html.indexOf('/app.js'));assert.match(html,/href="\/admin.css"/);assert.match(html,/id="admin-open"[^>]*hidden/);assert.match(html,/id="admin-dialog" aria-labelledby="admin-title"/);assert.match(html,/href="\/admin(?:\?login=1)?">管理员入口/);assert.match(file('admin.css'),/border-radius:0/);});
+ if(process.env.MC_PANEL_BROWSER_TEST==='1')await browserModalStability('admin');
  console.log(`${passed} administration UI tests passed; no real maintenance configuration changed`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

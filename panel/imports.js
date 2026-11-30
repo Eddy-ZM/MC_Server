@@ -14,6 +14,15 @@
   let nameChecked = false;
   let available = true;
 
+  function update(element, property, value) {
+    if (element[property] !== value) element[property] = value;
+  }
+  function attribute(element, name, value) {
+    const previous = element.getAttribute(name);
+    if (value === null) { if (previous !== null) element.removeAttribute(name); }
+    else if (previous !== String(value)) element.setAttribute(name, String(value));
+  }
+
   function validProjectName(value) {
     const original = value.trim();
     if (!original) return true;
@@ -23,8 +32,8 @@
     return Boolean(match && /\p{L}/u.test(match[1]));
   }
   function nameWarning(invalid) {
-    $('import-name-rule').className = 'import-name-note' + (invalid ? ' is-invalid' : '');
-    $('import-name').setAttribute('aria-invalid', String(invalid));
+    update($('import-name-rule'), 'className', 'import-name-note' + (invalid ? ' is-invalid' : ''));
+    attribute($('import-name'), 'aria-invalid', String(invalid));
   }
   function checkName() {
     nameChecked = true;
@@ -39,7 +48,7 @@
       .replace(/\/(?:Users|home|tmp|srv|var|opt|mnt)\/[^\s"'<>]+/g, '[本机路径已隐藏]');
   }
   function say(value, options = {}) {
-    $('import-message').textContent = ''; $('import-message').hidden = true;
+    update($('import-message'), 'textContent', ''); update($('import-message'), 'hidden', true);
     if (value) window.PanelNotice.show(publicText(value),options);
   }
   const observedJobs = new Set(), notifiedTerminal = new Set();
@@ -49,33 +58,34 @@
     const valid = /^[a-z0-9-]{1,40}$/.test(serverId || '') && metadata &&
       metadata.download_url === prefix + serverId && Number.isFinite(metadata.size) && metadata.size > 0;
     if (valid) {
-      element.href = metadata.download_url; element.download = '';
-      element.textContent = '下载客户端 · CurseForge · ' + size(metadata.size);
-      element.title = publicText(metadata.name || '') + (metadata.version ? ' ' + publicText(metadata.version) : '');
-      element.removeAttribute('aria-disabled');
+      attribute(element, 'href', metadata.download_url); attribute(element, 'download', '');
+      update(element, 'textContent', '下载客户端 · CurseForge · ' + size(metadata.size));
+      update(element, 'title', publicText(metadata.name || '') + (metadata.version ? ' ' + publicText(metadata.version) : ''));
+      attribute(element, 'aria-disabled', null);
     } else {
-      element.removeAttribute('href'); element.removeAttribute('download');
-      element.setAttribute('aria-disabled', 'true'); element.title = '';
-      element.textContent = '客户端下载暂不可用';
+      attribute(element, 'href', null); attribute(element, 'download', null);
+      attribute(element, 'aria-disabled', 'true'); update(element, 'title', '');
+      update(element, 'textContent', '客户端下载暂不可用');
     }
     return Boolean(valid);
   }
   function clearDownloads() {
-    $('import-detail-downloads').hidden = true;
+    update($('import-detail-downloads'), 'hidden', true);
     downloadLink($('import-client-download'), null, '');
-    $('import-download-info').textContent = '';
+    update($('import-download-info'), 'textContent', '');
   }
   function clearDiagnosis() {
-    $('import-diagnosis').hidden = true;
+    update($('import-diagnosis'), 'hidden', true);
     for (const id of ['import-diagnosis-title','import-diagnosis-summary','import-diagnosis-mod','import-diagnosis-details','import-diagnosis-repairs']) {
-      $(id).textContent = ''; $(id).hidden = true;
+      update($(id), 'textContent', ''); update($(id), 'hidden', true);
     }
-    $('import-diagnosis-suggestions').replaceChildren(); $('import-diagnosis-suggestions').hidden = true;
+    const suggestions = $('import-diagnosis-suggestions');
+    if (suggestions.children.length) suggestions.replaceChildren();
+    update(suggestions, 'hidden', true);
   }
   function renderDiagnosis(job) {
-    clearDiagnosis();
     const diagnosis = job.diagnosis;
-    if (!diagnosis || typeof diagnosis !== 'object' || Array.isArray(diagnosis)) return;
+    if (!diagnosis || typeof diagnosis !== 'object' || Array.isArray(diagnosis)) { clearDiagnosis(); return; }
     const text = (value, limit) => typeof value === 'string' ?
       publicText(value.slice(0,limit*4)).replace(/[\x00-\x08\x0b-\x1f\x7f]/g,'').trim().slice(0,limit) : '';
     const values = [
@@ -86,33 +96,31 @@
     ];
     let visible = false;
     for (const [id, value] of values) {
-      $(id).textContent = id === 'import-diagnosis-mod' && value ? '相关模组：' + value : value;
-      $(id).hidden = !value; visible = visible || Boolean(value);
+      update($(id), 'textContent', id === 'import-diagnosis-mod' && value ? '相关模组：' + value : value);
+      update($(id), 'hidden', !value); visible = visible || Boolean(value);
     }
-    const suggestions = Array.isArray(diagnosis.suggestions) ? diagnosis.suggestions.slice(0,8) : [];
-    for (const suggestion of suggestions) {
-      const value = text(suggestion,400);
-      if (!value) continue;
-      const item = document.createElement('li'); item.textContent = value;
-      $('import-diagnosis-suggestions').append(item); visible = true;
+    const suggestions = (Array.isArray(diagnosis.suggestions) ? diagnosis.suggestions.slice(0,8) : []).map(value => text(value,400)).filter(Boolean);
+    const list = $('import-diagnosis-suggestions');
+    if (list.children.length !== suggestions.length || suggestions.some((value,index) => list.children[index].textContent !== value)) {
+      const items = suggestions.map(value => { const item = document.createElement('li'); item.textContent = value; return item; });
+      list.replaceChildren(...items);
     }
-    $('import-diagnosis-suggestions').hidden = !$('import-diagnosis-suggestions').children.length;
+    update(list, 'hidden', !suggestions.length); visible = visible || suggestions.length > 0;
     const attempts = job.repair_attempts;
-    if (Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 5) {
-      $('import-diagnosis-repairs').textContent = '已执行自动修复复测 ' + attempts + ' 次';
-      $('import-diagnosis-repairs').hidden = false;
-    }
-    $('import-diagnosis').hidden = !visible;
+    const repaired = Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 5;
+    update($('import-diagnosis-repairs'), 'textContent', repaired ? '已执行自动修复复测 ' + attempts + ' 次' : '');
+    update($('import-diagnosis-repairs'), 'hidden', !repaired);
+    update($('import-diagnosis'), 'hidden', !visible);
   }
   function stale(version) { return version !== generation || !authenticated; }
   function importDisabled() { const error = new Error('Service Unavailable'); error.status = 503; error.code = 'import_disabled'; return error; }
   function resetUploadControls() {
-    $('import-open').disabled = !authenticated || !available;
-    $('import-unavailable').textContent = 'Service Unavailable';
-    $('import-unavailable').hidden = !authenticated || available;
-    $('import-submit').disabled = uploading || !available;
-    $('import-close').disabled = uploading;
-    for (const id of ['import-file','import-kind','import-name','import-eula']) $(id).disabled = uploading || !available;
+    update($('import-open'), 'disabled', !authenticated || !available);
+    update($('import-unavailable'), 'textContent', 'Service Unavailable');
+    update($('import-unavailable'), 'hidden', !authenticated || available);
+    update($('import-submit'), 'disabled', uploading || !available);
+    update($('import-close'), 'disabled', uploading);
+    for (const id of ['import-file','import-kind','import-name','import-eula']) update($(id), 'disabled', uploading || !available);
   }
   function setAvailability(value) {
     available = value === true;
@@ -181,10 +189,10 @@
 
   function renderDetail(job) {
     if (!opened || !job || job.id !== selected) return;
-    $('import-detail').hidden = false;
-    $('import-detail-title').textContent = publicText(job.name || job.filename || '整合包导入');
-    $('import-detail-stage').textContent = (labels[job.status] || '处理中') +
-      (job.stage && job.stage !== job.status ? ' · ' + (labels[job.stage] || publicText(job.stage)) : '');
+    update($('import-detail'), 'hidden', false);
+    update($('import-detail-title'), 'textContent', publicText(job.name || job.filename || '整合包导入'));
+    update($('import-detail-stage'), 'textContent', (labels[job.status] || '处理中') +
+      (job.stage && job.stage !== job.status ? ' · ' + (labels[job.stage] || publicText(job.stage)) : ''));
     const analysis = job.analysis || {}, parts = [];
     if (analysis.source_format) parts.push('来源 ' + publicText(analysis.source_format));
     if (analysis.minecraft) parts.push('Minecraft ' + publicText(analysis.minecraft));
@@ -194,27 +202,28 @@
     if (Array.isArray(analysis.compatibility_fixes) && analysis.compatibility_fixes.length) {
       parts.push('已应用兼容修复 ' + analysis.compatibility_fixes.length + ' 项');
     }
-    $('import-detail-analysis').textContent = parts.join(' · ');
+    update($('import-detail-analysis'), 'textContent', parts.join(' · '));
     renderDiagnosis(job);
     const result = job.result;
-    $('import-detail-result').textContent = job.status === 'ready' && result ?
-      publicText(result.name || job.name) + ' · 游戏端口 ' + result.port + ' · RCON ' + result.rcon_port : '';
+    update($('import-detail-result'), 'textContent', job.status === 'ready' && result ?
+      publicText(result.name || job.name) + ' · 游戏端口 ' + result.port + ' · RCON ' + result.rcon_port : '');
     if (job.status === 'ready' && result) {
       const clientReady = downloadLink($('import-client-download'), result.client, result.id);
-      $('import-detail-downloads').hidden = false;
-      $('import-download-info').textContent = clientReady ?
+      update($('import-detail-downloads'), 'hidden', false);
+      update($('import-download-info'), 'textContent', clientReady ?
         '将客户端 ZIP 导入 CurseForge。客户端包已检查结构与版本信息，实际客户端启动仍需在你的电脑上验证；服务端仅在主机部署，不提供下载。' :
-        '配套下载尚未就绪；若包内只有配置或模组、缺少所需信息，请查看任务失败原因与日志。';
+        '配套下载尚未就绪；若包内只有配置或模组、缺少所需信息，请查看任务失败原因与日志。');
     } else clearDownloads();
     const pane = $('import-log'), top = pane.scrollTop, atEnd = pane.scrollHeight - pane.clientHeight - top < 48;
     const text = publicText(job.log_tail || '暂无检查或测试日志。');
-    if (pane.textContent !== text) { pane.textContent = text; pane.scrollTop = atEnd ? pane.scrollHeight : top; }
+    if (pane.textContent !== text) { pane.textContent = text; update(pane, 'scrollTop', atEnd ? pane.scrollHeight : top); }
   }
 
   async function refreshDetail(force = false) {
     if (!authenticated || !opened || !selected || uploading) return;
     if (detailBusy) { if (force) detailQueued = true; return; }
-    detailBusy = true; $('import-refresh').disabled = true;
+    detailBusy = true;
+    if (force) update($('import-refresh'), 'disabled', true);
     const id = selected, version = generation;
     try {
       const data = await api('/api/imports/' + id);
@@ -227,8 +236,9 @@
       if (error.status === 401) { setAuthenticated(false); say('登录已过期，请重新登录。'); } else say(error.message,{key:'import-detail-error:' + id,kind:'error'});
     } finally {
       if (version === generation) {
-        detailBusy = false; $('import-refresh').disabled = false;
-        if (detailQueued) { detailQueued = false; void refreshDetail(); }
+        detailBusy = false;
+        if (force) update($('import-refresh'), 'disabled', false);
+        if (detailQueued) { detailQueued = false; void refreshDetail(true); }
       }
     }
   }

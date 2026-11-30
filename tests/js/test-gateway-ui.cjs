@@ -9,6 +9,7 @@ class Element{
  showModal(){this.open=true;}
  close(){const was=this.open;this.open=false;if(was&&this.onclose)this.onclose();if(was&&this.closed)this.closed();}
  removeAttribute(name){delete this[name];}
+ hasAttribute(name){return Object.hasOwn(this,name);}
  set innerHTML(value){throw new Error('HTML injection '+value);}
 }
 const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
@@ -72,6 +73,18 @@ if(require.main===module)(async()=>{
   e.data.internal_revision='unrelated metadata';await e.advance(12000);
   for(let i=0;i<ids.length;i++){assert.equal(e.$(ids[i]).children.length,before[i].length);for(let j=0;j<before[i].length;j++)assert.equal(e.$(ids[i]).children[j],before[i][j]);}
   assert.equal(e.$('gateway-dialog').scrollTop,240);assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.calls.length,5);
+ });
+ await test('unchanged polls and main status callbacks write no scalar modal DOM properties',async()=>{
+  for(const progress of [false,true]){
+   const e=environment();if(progress){e.data.status='preparing';e.data.progress={stage:'copying',message:'正在复制',percent:37.5};}
+   await e.login();const writes=[];
+   for(const id of ['gateway-refresh','gateway-admin-actions','gateway-check','gateway-prepare','gateway-enable','gateway-disable','gateway-remove','gateway-loading','gateway-status','gateway-reason','gateway-address-section','gateway-address','gateway-validation','gateway-worlds-empty','gateway-progress-section','gateway-progress-label']){
+    const node=e.$(id);for(const property of ['hidden','disabled','textContent']){let value=node[property];Object.defineProperty(node,property,{configurable:true,get:()=>value,set:next=>{writes.push(id+':'+property);value=next;}});}
+    node.dataset=new Proxy(node.dataset,{set(target,key,value){writes.push(id+':data-'+String(key));target[key]=value;return true;}});
+   }
+   for(let i=0;i<4;i++){await e.advance(3000);e.panel.setServers(e.servers);e.panel.setAuthenticated(true,'player','admin');}
+   assert.deepEqual(writes,[]);
+  }
  });
  await test('changed visible facts and worlds update without rebuilding unaffected sections',async()=>{
   const e=environment();e.data.plan.warnings=['仍需验证'];await e.login();
@@ -242,5 +255,6 @@ if(require.main===module)(async()=>{
   const e=environment();await e.login();e.route=()=>{throw new Error('temporary network issue');};await e.panel.refresh();assert.equal(e.$('notice-text').textContent,'temporary network issue');
   const timeout=environment();await timeout.login();timeout.route=(url,body)=>{if(body){const error=new Error('timeout');error.timeout=true;throw error;}return structuredClone(timeout.data);};await timeout.click('prepare');assert.match(timeout.$('notice-text').textContent,/结果暂时未知/);assert.doesNotMatch(timeout.$('notice-text').textContent,/请联系管理员/);
  });
+ if(process.env.MC_PANEL_BROWSER_TEST==='1')await require('./test-admin-ui.cjs').browserModalStability('gateway');
  console.log(`${passed} gateway UI behavior tests passed; mocked API only, no real game operations`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -6,14 +6,21 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname,'..','..','panel','imports.js'),'utf8');
 const html = fs.readFileSync(path.join(__dirname,'..','..','panel','imports.html.fragment'),'utf8');
 const ID = 'a'.repeat(32);
+const observedProperties=new Set(['hidden','disabled','value','checked','textContent','open','scrollTop','className','title','href','download']);
 class Element {
-  constructor(tag='div') { this.tagName=tag; this.children=[]; this.hidden=false; this.disabled=false; this.value=''; this.checked=false; this.files=[]; this.textContent=''; this.open=false; this.scrollTop=0; this.scrollHeight=500; this.clientHeight=100; this.className=''; this.attributes=new Map(); this.events=new Map(); this.classList={contains:name=>this.className.split(/\s+/).includes(name),toggle:(name,enabled)=>{const names=new Set(this.className.split(/\s+/).filter(Boolean)); if(enabled===undefined)enabled=!names.has(name); if(enabled)names.add(name);else names.delete(name);this.className=[...names].join(' ');return enabled;}}; }
-  append(...nodes) { for(const node of nodes){node.parentNode=this;this.children.push(node);} }
-  replaceChildren(...nodes) { this.children=[];this.append(...nodes); }
+  constructor(tag='div',record=()=>{}) { this.tagName=tag; this.children=[]; this.hidden=false; this.disabled=false; this.value=''; this.checked=false; this.files=[]; this.textContent=''; this.open=false; this.scrollTop=0; this.scrollHeight=500; this.clientHeight=100; this.className=''; this.attributes=new Map(); this.events=new Map(); this.record=record; this.classList={contains:name=>this.className.split(/\s+/).includes(name),toggle:(name,enabled)=>{const names=new Set(this.className.split(/\s+/).filter(Boolean)); if(enabled===undefined)enabled=!names.has(name); if(enabled)names.add(name);else names.delete(name);this.className=[...names].join(' ');return enabled;}};
+    return new Proxy(this,{set(target,key,value,receiver){if(observedProperties.has(key))record(target,key,value);return Reflect.set(target,key,value,receiver);}});
+  }
+  append(...nodes) { this.record(this,'append',nodes.length);for(const node of nodes){node.parentNode=this;this.children.push(node);} }
+  replaceChildren(...nodes) { this.record(this,'replaceChildren',nodes.length);this.children=[];this.append(...nodes); }
   remove() { if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(x=>x!==this); }
-  setAttribute(name,value){this.attributes.set(name,String(value));this[name]=String(value);}
+  setAttribute(name,value){this.record(this,'attribute:'+name,String(value));this.attributes.set(name,String(value));if(!['href','download'].includes(name))this[name]=String(value);}
   getAttribute(name){return this.attributes.has(name)?this.attributes.get(name):null;}
-  removeAttribute(name){this.attributes.delete(name);delete this[name];}
+  removeAttribute(name){this.record(this,'removeAttribute:'+name,null);this.attributes.delete(name);delete this[name];}
+  get href(){return this.attributes.has('href')?this.attributes.get('href'):undefined;}
+  set href(value){this.setAttribute('href',value);}
+  get download(){return this.attributes.has('download')?this.attributes.get('download'):undefined;}
+  set download(value){this.setAttribute('download',value);}
   addEventListener(name,callback){this.events.set(name,callback);}
   showModal(){this.open=true;}
   close(){const active=this.open;this.open=false;if(active&&typeof this.onclose==='function')this.onclose();if(active&&this.events.has('close'))this.events.get('close')({target:this});}
@@ -27,9 +34,10 @@ const response=(data,status=200)=>({ok:status<400,status,json:async()=>data});
 function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};}
 function file(name='Pack.zip',size=9*1024*1024){return{name,size,slices:[],slice(start,end){this.slices.push([start,end]);return{size:end-start,start,end};},arrayBuffer(){throw new Error('Whole-file reads are forbidden');}};}
 function environment(){
-  const elements=new Map(),intervals=new Map(),timers=new Map(),events=new Map(),calls=[],routes=new Map();let counter=0;
-  const env={calls,routes,intervals,timers,jobs:[],readyRefreshes:0,job:{id:ID,filename:'Pack.zip',name:'Pack',status:'uploading',uploaded:0,size:0,message:'Uploading'}};
-  const document={hidden:false,getElementById(id){if(!elements.has(id)){const element=new Element(),tag=html.match(new RegExp('<[^>]+\\bid=["\']'+id+'["\'][^>]*>'));if(tag){const style=tag[0].match(/\bclass=["']([^"']*)["']/);if(style)element.className=style[1];if(/\shidden(?:\s|>|=)/.test(tag[0]))element.hidden=true;for(const value of tag[0].matchAll(/\b(aria-[\w-]+)=["']([^"']*)["']/g))element.setAttribute(value[1],value[2]);}elements.set(id,element);}return elements.get(id);},createElement(tag){return new Element(tag);},addEventListener(name,callback){events.set(name,callback);}};
+  const elements=new Map(),intervals=new Map(),timers=new Map(),events=new Map(),calls=[],routes=new Map(),writes=[];let counter=0;
+  const record=(element,key,value)=>writes.push({id:element.fixtureId||element.tagName,key,value});
+  const env={calls,routes,intervals,timers,writes,jobs:[],readyRefreshes:0,job:{id:ID,filename:'Pack.zip',name:'Pack',status:'uploading',uploaded:0,size:0,message:'Uploading'}};
+  const document={hidden:false,getElementById(id){if(!elements.has(id)){const element=new Element('div',record),tag=html.match(new RegExp('<[^>]+\\bid=["\']'+id+'["\'][^>]*>'));element.fixtureId=id;if(tag){const style=tag[0].match(/\bclass=["']([^"']*)["']/);if(style)element.className=style[1];if(/\shidden(?:\s|>|=)/.test(tag[0]))element.hidden=true;for(const value of tag[0].matchAll(/\b(aria-[\w-]+)=["']([^"']*)["']/g))element.setAttribute(value[1],value[2]);}elements.set(id,element);}return elements.get(id);},createElement(tag){return new Element(tag,record);},addEventListener(name,callback){events.set(name,callback);}};
   env.$=id=>document.getElementById(id);env.$('import-kind').value='auto';env.$('import-panel').hidden=true;
   const window={refreshStatus(){env.readyRefreshes++;}};
   const sandbox={document,window,AbortController,console,
@@ -57,6 +65,7 @@ function environment(){
   env.inputName=value=>{const input=env.$('import-name');input.value=value;const handler=input.oninput||input.events.get('input');assert.equal(typeof handler,'function','Project name requires an input handler');handler({target:input,currentTarget:input});};
   env.fireTimer=ms=>{const timer=[...timers.values()].find(value=>value.ms===ms);assert.ok(timer);timer.callback();};
   env.refresh=async()=>{await env.$('import-refresh').onclick();await settle();};
+  env.poll=async()=>{for(const timer of [...intervals.values()])timer.callback();await settle();};
   env.track=async(job={})=>{await env.login();env.choose(file('Pack.zip',128));await env.submit();env.job={...env.job,...job};await env.refresh();};
   return env;
 }
@@ -467,6 +476,60 @@ function environment(){
   await test('start rejection remains import-specific while current job progress can still be read',async()=>{const env=environment();await env.login();env.choose(file('Pack.zip',128));env.routes.set(`/api/imports/${ID}/start`,()=>response({code:'import_disabled',error:'Service Unavailable'},503));await env.submit();await settle();const before=env.calls.filter(call=>call.options.method==='POST').length;assert.equal(env.$('notice-text').textContent,'Service Unavailable');assert.equal(env.$('import-panel').hidden,false);env.job={...env.job,log_tail:'现有任务的只读进度'};await env.refresh();assert.equal(env.$('import-log').textContent,'现有任务的只读进度');assert.equal(env.calls.filter(call=>call.options.method==='POST').length,before);});
   await test('availability changes while logged out never show a disabled hint or make requests',async()=>{const env=environment();env.panel.setAvailability(false);assert.equal(env.$('import-open').disabled,true);assert.equal(env.$('import-unavailable').hidden,true);assert.equal(env.open(),false);await env.submit();assert.equal(env.calls.length,0);});
   await test('the new hint is accessible in actual HTML and disabled colors override the Minecraft theme',async()=>{const page=fs.readFileSync(path.join(__dirname,'..','..','panel','index.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'..','..','panel','imports.css'),'utf8');assert.match(page,/id="import-open"[^>]*aria-describedby="import-unavailable"/);assert.match(page,/id="import-unavailable" hidden>Service Unavailable<\/small>/);assert.match(css,/#import-panel #import-open:disabled/);});
+  await test('five unchanged background polls and main availability updates perform no DOM or disabled writes',async()=>{
+    const env=environment();await env.track({status:'testing',stage:'testing',log_tail:'CURRENT_LOG',repair_attempts:1,
+      analysis:{source_format:'curseforge',minecraft:'1.20.1',loader_kind:'forge'},
+      diagnosis:{title:'当前检查',summary:'保留当前说明',details:'正在测试',suggestions:['等待测试完成','查看实时日志']}});
+    const suggestions=[...env.$('import-diagnosis-suggestions').children];env.$('import-dialog').scrollTop=120;env.$('import-log').scrollTop=123;env.writes.length=0;
+    for(let i=0;i<5;i++){env.panel.setAuthenticated(true);env.panel.setAvailability(true);env.panel.setCsrf('current');await env.poll();}
+    assert.deepEqual(env.writes,[]);assert.deepEqual(env.$('import-diagnosis-suggestions').children,suggestions);
+    assert.equal(env.$('import-dialog').scrollTop,120);assert.equal(env.$('import-log').scrollTop,123);assert.equal(env.$('import-refresh').disabled,false);
+  });
+  await test('a new log line updates only log text while actual stage and analysis changes remain visible',async()=>{
+    const env=environment();await env.track({status:'testing',log_tail:'FIRST',analysis:{minecraft:'1.20.1'},diagnosis:{summary:'稳定诊断',suggestions:['保留建议']}});
+    env.$('import-log').scrollTop=100;const suggestion=env.$('import-diagnosis-suggestions').children[0];env.writes.length=0;
+    env.job={...env.job,log_tail:'FIRST\nSECOND'};await env.poll();
+    assert.deepEqual(env.writes,[{id:'import-log',key:'textContent',value:'FIRST\nSECOND'}]);assert.equal(env.$('import-log').scrollTop,100);
+    env.writes.length=0;env.job={...env.job,status:'preparing',analysis:{minecraft:'1.21.1'},diagnosis:{...env.job.diagnosis,summary:'新检查说明'}};await env.poll();
+    assert.match(env.$('import-detail-stage').textContent,/正在准备服务端/);assert.match(env.$('import-detail-analysis').textContent,/1.21.1/);assert.equal(env.$('import-diagnosis-summary').textContent,'新检查说明');
+    assert.equal(env.$('import-diagnosis-suggestions').children[0],suggestion);
+    assert.deepEqual(env.writes.map(value=>value.id).sort(),['import-detail-analysis','import-detail-stage','import-diagnosis-summary'].sort());
+  });
+  await test('diagnosis suggestion nodes rebuild only for changed sanitized suggestions and clearing is idempotent',async()=>{
+    const env=environment();await env.track({status:'testing',diagnosis:{title:'诊断',suggestions:['同一建议']}});
+    const suggestion=env.$('import-diagnosis-suggestions').children[0];env.writes.length=0;
+    env.job={...env.job,diagnosis:{title:'新标题',suggestions:['同一建议']}};await env.poll();
+    assert.equal(env.$('import-diagnosis-suggestions').children[0],suggestion);assert.deepEqual(env.writes,[{id:'import-diagnosis-title',key:'textContent',value:'新标题'}]);
+    env.writes.length=0;env.job={...env.job,diagnosis:{title:'新标题',suggestions:['已更新建议','新增建议']}};await env.poll();
+    assert.deepEqual(env.$('import-diagnosis-suggestions').children.map(item=>item.textContent),['已更新建议','新增建议']);
+    assert.equal(env.writes.filter(value=>value.id==='import-diagnosis-suggestions'&&value.key==='replaceChildren').length,1);
+    env.job={...env.job,diagnosis:null};await env.poll();assert.equal(env.$('import-diagnosis').hidden,true);assert.equal(env.$('import-diagnosis-suggestions').children.length,0);
+    env.writes.length=0;await env.poll();assert.deepEqual(env.writes,[]);
+  });
+  await test('ready download comparisons use raw attributes despite browser absolute href normalization',async()=>{
+    const env=environment();await env.track({status:'ready',result:{id:'new-pack',name:'Fixture',port:25572,rcon_port:25592,client:{name:'Fixture client',version:'1.0',size:1048576,download_url:'/api/downloads/new-pack'}}});
+    const link=env.$('import-client-download');Object.defineProperty(link,'href',{configurable:true,get(){const value=this.getAttribute('href');return value===null?undefined:'https://fixture.invalid'+value;},set(value){this.setAttribute('href',value);}});
+    env.writes.length=0;for(let i=0;i<5;i++)await env.refresh();
+    assert.equal(link.getAttribute('href'),'/api/downloads/new-pack');assert.equal(link.href,'https://fixture.invalid/api/downloads/new-pack');
+    assert.deepEqual(env.writes.map(value=>[value.id,value.key,value.value]),Array.from({length:10},(_,i)=>['import-refresh','disabled',i%2===0]));
+    env.job={...env.job,result:{...env.job.result,client:{...env.job.result.client,name:'Updated client'}}};await env.refresh();assert.equal(link.title,'Updated client 1.0');
+    env.job={...env.job,result:{...env.job.result,client:null}};await env.refresh();assert.equal(link.getAttribute('href'),null);assert.equal(link.getAttribute('download'),null);
+    env.writes.length=0;await env.refresh();assert.deepEqual(env.writes.map(value=>[value.id,value.key]),[['import-refresh','disabled'],['import-refresh','disabled']]);
+  });
+  await test('manual refresh queued behind a silent poll stays manual and duplicate clicks share one follow-up',async()=>{
+    const env=environment();await env.track({status:'testing',log_tail:'UNCHANGED'});const first=deferred(),second=deferred();let reads=0;
+    env.routes.set(`/api/imports/${ID}`,()=>++reads===1?first.promise:second.promise);env.writes.length=0;
+    await env.poll();await env.refresh();await env.refresh();assert.equal(reads,1);assert.equal(env.$('import-refresh').disabled,false);
+    first.resolve(response({job:env.job}));await settle();assert.equal(reads,2);assert.equal(env.$('import-refresh').disabled,true);
+    second.resolve(response({job:env.job}));await settle();assert.equal(env.$('import-refresh').disabled,false);
+    assert.deepEqual(env.writes,[{id:'import-refresh',key:'disabled',value:true},{id:'import-refresh',key:'disabled',value:false}]);
+  });
+  await test('closing a queued read discards old content and cannot trigger its follow-up in a new dialog',async()=>{
+    const env=environment();await env.track({status:'testing'});const pending=deferred();env.routes.set(`/api/imports/${ID}`,()=>pending.promise);
+    await env.poll();await env.refresh();env.close();env.open();const reads=env.calls.length;env.writes.length=0;
+    pending.resolve(response({job:{...env.job,log_tail:'OLD_PRIVATE_LOG',diagnosis:{title:'OLD_REPORT'}}}));await settle();
+    assert.equal(env.calls.length,reads);assert.deepEqual(env.writes,[]);assert.equal(env.$('import-log').textContent,'');assert.equal(env.$('import-diagnosis').hidden,true);assert.equal(env.intervals.size,0);
+  });
   assert.ok(html.includes('accept=".zip,.mrpack,.7z,.rar,.tar,.tar.gz,.tgz"')&&html.includes('Minecraft EULA')&&html.includes('隔离开服测试'));
   for(const launcher of ['CurseForge','Modrinth','Prism','MultiMC','HMCL','PCL'])assert.ok(html.includes(launcher));
   assert.ok(html.includes('暂不支持加密或分卷')&&html.includes('无法转换时会显示原因'));

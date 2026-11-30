@@ -17,6 +17,9 @@
   let servers=new Map();
   let hooks={request:null,onBusyChange(){},onUnauthorized(){},refreshStatus(){},isBlocked(){return false;}};
 
+  function set(id,property,value){const node=$(id);if(node[property]!==value)node[property]=value;}
+  function indeterminate(){const node=$('gateway-progress');if(node.hasAttribute('value'))node.removeAttribute('value');}
+
   function publicText(value,fallback='',maximum=700) {
     if (typeof value!=='string') return fallback;
     const text=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'').slice(0,maximum);
@@ -83,28 +86,27 @@
   function updateProgress() {
     const working=snapshot && ['checking','preparing','stopping'].includes(snapshot.status);
     const show=Boolean(authenticated && dialog.open && selected && (working || mutation || currentTask));
-    $('gateway-progress-section').hidden=!show;
-    if(!show){$('gateway-progress-label').textContent='';$('gateway-progress').removeAttribute('value');return;}
+    set('gateway-progress-section','hidden',!show);
+    if(!show){set('gateway-progress-label','textContent','');indeterminate();return;}
     const progress=working && snapshot.progress && typeof snapshot.progress==='object'?snapshot.progress:null;
     const submitting={check:'正在提交适配检查，请稍候…',prepare:'正在提交准备任务，请稍候…',
       enable:'正在启用入口，请稍候…',disable:'正在停用入口，请稍候…',remove:'正在备份并移除入口，请稍候…'};
     const waiting=currentTask && (currentTask.name==='check'?'适配检查已提交，正在等待检查结果…':'准备任务已提交，正在等待组件和副本准备结果…');
     const fallback=working?(snapshot.status==='checking'?'正在检查适配，请稍候…':snapshot.status==='stopping'?'正在保存并关闭入口，请稍候…':'正在准备组件和存档副本，请稍候…')
       :mutation?(submitting[action]||'正在处理入口操作，请稍候…'):waiting;
-    $('gateway-progress-label').textContent=progressLabel(progress,fallback);
+    set('gateway-progress-label','textContent',progressLabel(progress,fallback));
     const percent=progress && Number.isFinite(progress.percent)?Math.min(100,Math.max(0,progress.percent)):null;
-    if(percent===null)$('gateway-progress').removeAttribute('value');else $('gateway-progress').value=percent;
+    if(percent===null)indeterminate();else if(!$('gateway-progress').hasAttribute('value') || $('gateway-progress').value!==percent)$('gateway-progress').value=percent;
   }
   function updateControls() {
-    $('gateway-refresh').disabled=loading || mutation;
-    $('gateway-admin-actions').hidden=!admin();
+    set('gateway-refresh','disabled',loading || mutation);
+    set('gateway-admin-actions','hidden',!admin());
     for (const name of actions) {
-      const button=$('gateway-'+name);
-      button.hidden=!admin();button.disabled=!allowed(name);
-      button.textContent=(mutation && action===name) || (currentTask && currentTask.name===name)
-        ? name==='check'?'正在检查适配…':name==='remove'?'正在备份…':mutation?'正在提交…':'正在准备…' : names[name];
+      set('gateway-'+name,'hidden',!admin());set('gateway-'+name,'disabled',!allowed(name));
+      set('gateway-'+name,'textContent',(mutation && action===name) || (currentTask && currentTask.name===name)
+        ? name==='check'?'正在检查适配…':name==='remove'?'正在备份…':mutation?'正在提交…':'正在准备…' : names[name]);
     }
-    $('gateway-loading').hidden=!loading;
+    set('gateway-loading','hidden',!loading);
     updateProgress();
   }
   function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
@@ -153,13 +155,15 @@
       throw new Error('入口状态暂不可用，请刷新后重试。');
     const wasBusy=busy();snapshot=data;
     const failure=observeRuntimeFailure(data);
-    $('gateway-status').textContent=failure && data.status==='failed'?(failure.kind==='lobby'?'大厅启动未完成':'入口启动未完成'):labels[data.status];
-    $('gateway-status').dataset.state=data.status;$('gateway-reason').dataset.state=data.status;
-    $('gateway-reason').textContent=publicText(data.reason,'入口状态需由主机管理员检查。');
+    set('gateway-status','textContent',failure && data.status==='failed'?(failure.kind==='lobby'?'大厅启动未完成':'入口启动未完成'):labels[data.status]);
+    const status=$('gateway-status'),reason=$('gateway-reason');
+    if(status.dataset.state!==data.status)status.dataset.state=data.status;
+    if(reason.dataset.state!==data.status)reason.dataset.state=data.status;
+    set('gateway-reason','textContent',publicText(data.reason,'入口状态需由主机管理员检查。'));
     const address=typeof data.public_address==='string'?data.public_address:'';
     const addressMatch=/^(?:[A-Za-z0-9][A-Za-z0-9.-]{0,250}|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$/.exec(address);
     const validAddress=addressMatch && Number(addressMatch[1])>=1 && Number(addressMatch[1])<=65535;
-    $('gateway-address-section').hidden=!validAddress;$('gateway-address').textContent=validAddress?address:'';
+    set('gateway-address-section','hidden',!validAddress);set('gateway-address','textContent',validAddress?address:'');
     const plan=data.plan && typeof data.plan==='object'?data.plan:{};
     const forwarding={modern:'现代身份转发',legacy:'本机兼容身份转发',bungeeguard:'带密钥身份转发'};
     const facts=[['Minecraft',plan.minecraft],['加载器',plan.loader],['正版身份',plan.forwarding_mode?(forwarding[plan.forwarding_mode]||'等待适配验证'):null]];
@@ -177,9 +181,9 @@
     }
     renderSection('gateway-warnings',warningTexts,text=>{const item=document.createElement('li');item.textContent=text;return item;});
     const verified=data.runtime_verified===true;
-    $('gateway-validation').hidden=!['prepared','enabled','running'].includes(data.status) || verified;
+    set('gateway-validation','hidden',!['prepared','enabled','running'].includes(data.status) || verified);
     const worlds=Array.isArray(data.worlds)?data.worlds:[];
-    $('gateway-worlds-empty').hidden=worlds.length>0;
+    set('gateway-worlds-empty','hidden',worlds.length>0);
     const states={stopped:'未启动',starting:'正在启动',running:'运行中',stopping:'正在保存',failed:'启动未完成',unprepared:'等待准备'};
     const worldRows=[];
     for(const world of worlds.slice(0,256)) {

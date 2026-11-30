@@ -524,8 +524,8 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.servers[0].client = {name:'First Client',version:'1.0',size:1073741824,download_url:'/api/downloads/first'};
     await env.context.refreshStatus();
     assert.equal(env.get("cards.get('first').download.href"), '/api/downloads/first');
-    assert.ok(env.get("cards.get('first').download.textContent").includes('CurseForge'));
-    assert.ok(env.get("cards.get('first').download.textContent").includes('1.00 GB'));
+    assert.equal(env.get("cards.get('first').downloadLabel.textContent"),'下载客户端');
+    assert.equal(env.get("cards.get('first').downloadMeta.textContent"),'CurseForge · 1.00 GB');
     assert.equal(env.get("cards.get('second').download.href"), undefined);
     env.servers[0].client.download_url = 'https://untrusted.invalid/file.zip';
     await env.context.refreshStatus();
@@ -957,6 +957,47 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     pending.resolve(response({csrf:'old',user:env.user,servers:[{...env.server('first'),gateway_enabled:true,
       client_selector:{available:true,download_url:'/api/client-components/first',filename:'selector.jar',version:'1.1.0',size:20000}}]}));
     await task;assert.equal(env.get('authenticated'),false);assert.equal(env.get('cards.size'),0);assert.equal(env.$('servers').children.length,0);
+  });
+  await test('card downloads and world actions occupy two stable paired rows while primary actions stay direct',async()=>{
+    const env=await adminEnvironment(),entry=env.get("cards.get('first')");
+    assert.deepEqual(entry.downloadsRow.children,[entry.download,entry.selector]);assert.deepEqual(entry.worldsRow.children,[entry.worlds,entry.gateway]);
+    for(const control of ['start','logs','stop','remove'])assert.equal(entry[control].parentNode,entry.actions);
+    assert.equal(entry.downloadsRow.parentNode,entry.actions);assert.equal(entry.worldsRow.parentNode,entry.actions);
+    const row=entry.downloadsRow,label=entry.downloadLabel,worlds=entry.worldsRow;
+    await env.context.refreshStatus();assert.equal(entry.downloadsRow,row);assert.equal(entry.downloadLabel,label);assert.equal(entry.worldsRow,worlds);
+  });
+  await test('a single available download fills its row and unavailable clients never gain a link',async()=>{
+    const env=makeEnvironment();await settle();const entry=env.get("cards.get('first')");
+    env.servers[0]={...env.servers[0],gateway_enabled:true,client_selector:{available:true,download_url:'/api/client-components/first',filename:'selector.jar',version:'1.1.0',size:20420}};
+    await env.context.refreshStatus();assert.equal(entry.download.hidden,true);assert.equal(entry.selector.hidden,false);assert.equal(entry.download.href,undefined);
+    env.servers[0].client={download_url:'/api/downloads/first',size:1073741824};await env.context.refreshStatus();
+    assert.equal(entry.download.hidden,false);assert.equal(entry.selector.hidden,false);assert.equal(entry.download['aria-label'],'下载客户端 · CurseForge · 1.00 GB');
+    env.servers[0].gateway_enabled=false;await env.context.refreshStatus();assert.equal(entry.download.hidden,false);assert.equal(entry.selector.hidden,true);
+    env.servers[0].client=null;await env.context.refreshStatus();assert.equal(entry.download.hidden,false);assert.equal(entry.selector.hidden,true);assert.equal(entry.downloadLabel.textContent,'客户端暂不可用');assert.equal(entry.downloadMeta.hidden,true);assert.equal(entry.download.href,undefined);
+  });
+  await test('background status and log polls keep controls steady while explicit refresh remains guarded',async()=>{
+    const env=makeEnvironment();await settle();const status=deferred();env.routes.set('/api/status',()=>status.promise);
+    const silent=env.context.refreshStatus();assert.equal(env.$('refresh-status').disabled,false);assert.equal(env.get('statusBusy'),true);
+    status.resolve(response({csrf:'fixture',user:env.user,servers:env.servers}));await silent;assert.equal(env.$('refresh-status').disabled,false);
+    const manualStatus=deferred();env.routes.set('/api/status',()=>manualStatus.promise);const explicit=env.context.refreshStatus(true);assert.equal(env.$('refresh-status').disabled,true);
+    manualStatus.resolve(response({csrf:'fixture',user:env.user,servers:env.servers}));await explicit;assert.equal(env.$('refresh-status').disabled,false);
+    env.context.selectLogs('first');await settle();const logs=deferred();env.routes.set('/api/logs/first',()=>logs.promise);
+    const silentLogs=env.context.refreshLogs();assert.equal(env.$('refresh-logs').disabled,false);assert.equal(env.get('logsBusy'),true);
+    logs.resolve(response({text:'Initial log',exists:true}));await silentLogs;assert.equal(env.$('refresh-logs').disabled,false);
+    const manualLogs=deferred();env.routes.set('/api/logs/first',()=>manualLogs.promise);const explicitLogs=env.context.refreshLogs(true);assert.equal(env.$('refresh-logs').disabled,true);
+    manualLogs.resolve(response({text:'Initial log',exists:true}));await explicitLogs;assert.equal(env.$('refresh-logs').disabled,false);
+  });
+  await test('ordinary status polling preserves open password fields device panels and unchanged log scroll',async()=>{
+    const env=await adminEnvironment();env.devices=[deviceRecord('player')];const view=env.get("deviceViews.get('player')");
+    await env.context.showUserDevices({id:'player',username:'Player'},view);const first=view.panel.children[0];
+    env.context.selectLogs('first');await settle();env.$('log-text').scrollTop=175;
+    env.context.openPasswordDialog();fillPasswordForm(env,'unchanged-current','unchanged-next');env.$('password-dialog').scrollTop=40;
+    const showCount=env.$('password-dialog').showCount;
+    for(let i=0;i<3;i++){await env.context.refreshStatus();await env.context.refreshLogs();}
+    assert.equal(env.$('password-dialog').open,true);assert.equal(env.$('password-dialog').showCount,showCount);assert.equal(env.$('password-dialog').scrollTop,40);
+    assert.equal(env.$('current-password').value,'unchanged-current');assert.equal(env.$('new-password').value,'unchanged-next');assert.equal(env.$('confirm-password').value,'unchanged-next');
+    assert.equal(view.panel.open,true);assert.equal(view.panel.hidden,false);assert.equal(view.panel.children[0],first);assert.equal(env.$('log-text').scrollTop,175);
+    assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,1);
   });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

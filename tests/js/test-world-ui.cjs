@@ -3,14 +3,21 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const source=fs.readFileSync(path.join(__dirname,'..','..','panel','worlds.js'),'utf8');
 const html=fs.readFileSync(path.join(__dirname,'..','..','panel','index.html'),'utf8');
 class Element{
- constructor(tag='div'){this.tagName=tag;this.children=[];this.hidden=false;this.disabled=false;this.value='';this.textContent='';this.className='';this.open=false;this.dataset={};}
+ constructor(tag='div',document=null){this.tagName=tag;this.ownerDocument=document;this.children=[];this.writes={};this.hidden=false;this.disabled=false;this.value='';this.textContent='';this.className='';this.open=false;this.dataset={};this.scrollTop=0;this.selectionStart=0;this.selectionEnd=0;this.selectionDirection='none';}
  append(...items){for(const item of items){if(item.parentNode)item.parentNode.children=item.parentNode.children.filter(node=>node!==item);item.parentNode=this;this.children.push(item);}}
  appendChild(item){this.append(item);return item;}
- replaceChildren(...items){this.children=[];this.append(...items);}
+ replaceChildren(...items){for(const child of [...this.children])child.remove();this.append(...items);}
+ contains(node){return this===node||this.children.some(child=>child.contains(node));}
+ remove(){if(this.parentNode){this.parentNode.children=this.parentNode.children.filter(node=>node!==this);this.parentNode=null;}if(this.ownerDocument&&this.contains(this.ownerDocument.activeElement))this.ownerDocument.activeElement=null;}
+ insertBefore(item,before){if(item===before)return item;if(item.parentNode)item.remove();const index=before?this.children.indexOf(before):this.children.length;if(index<0)throw new Error('Unknown insertion anchor');this.children.splice(index,0,item);item.parentNode=this;return item;}
+ focus(){if(this.ownerDocument)this.ownerDocument.activeElement=this;}
+ select(){this.selectionStart=0;this.selectionEnd=this.value.length;}
+ setSelectionRange(start,end,direction='none'){this.selectionStart=start;this.selectionEnd=end;this.selectionDirection=direction;}
  showModal(){this.open=true;}
  close(){const opened=this.open;this.open=false;if(opened&&this.onclose)this.onclose();if(opened&&this.closed)this.closed();}
  set innerHTML(value){throw new Error('HTML injection: '+value);}
 }
+for(const property of ['hidden','disabled','value','textContent','className'])Object.defineProperty(Element.prototype,property,{get(){return this['_'+property];},set(value){this.writes[property]=(this.writes[property]||0)+1;this['_'+property]=value;}});
 const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
 const world=(id,name,players=[])=>({id:String(id),number:id,name,current:id===1,generated:id===1,participants:players,participant_count:players.length,players_truncated:false});
@@ -19,7 +26,8 @@ function environment(){
  const env={calls:[],confirmations:[],answer:true,blocked:false,changes:0,refreshes:0,unauthorized:0,notices:[],
   data:{current_id:'1',worlds:[world(1,'原世界',[{name:'Alex',uuid:'1234'}]),world(2,'新世界')],templates:[],can_manage:true},
   servers:[{id:'first',name:'世界测试服务器',state:'stopped',can_start:true,can_stop:false}]};
- const document={body:new Element('body'),getElementById(id){if(!elements.has(id)){const e=new Element();e.hidden=['notice-banner','world-state','world-empty','world-template-field'].includes(id);elements.set(id,e);}return elements.get(id);},createElement(tag){return new Element(tag);},querySelector(){return document.getElementById('world-dialog').open?document.getElementById('world-dialog'):null;},addEventListener(name,callback){if(name==='close')document.getElementById('world-dialog').closed=callback;}};
+ const document={activeElement:null,body:new Element('body'),getElementById(id){if(!elements.has(id)){const e=new Element('div',document);e.hidden=['notice-banner','world-state','world-empty','world-template-field'].includes(id);elements.set(id,e);}return elements.get(id);},createElement(tag){return new Element(tag,document);},querySelector(){return document.getElementById('world-dialog').open?document.getElementById('world-dialog'):null;},addEventListener(name,callback){if(name==='close')document.getElementById('world-dialog').closed=callback;}};
+ env.document=document;
  env.$=id=>document.getElementById(id);
  const window={confirm(text){env.confirmations.push(text);return env.answer;},setTimeout(callback,ms){const id=++serial;timers.set(id,{callback,ms});return id;},clearTimeout(id){timers.delete(id);}};
  const context=vm.createContext({window,document,console});
@@ -54,6 +62,41 @@ if(require.main===module)(async()=>{
  await test('switch sends only selected stable ID and refreshes current dialog without starting a server',async()=>{const e=environment();await e.login();await e.switch();const call=e.calls.find(call=>call.body);assert.equal(call.url,'/api/servers/first/worlds/switch');assert.deepEqual(JSON.parse(JSON.stringify(call.body)),{world_id:'2'});assert.equal(call.timeout,120000);assert.equal(e.refreshes,1);assert.equal(e.calls.filter(call=>!call.body).length,2);assert.equal(e.$('notice-text').textContent,'存档操作已完成');e.expire();assert.equal(e.$('notice-banner').hidden,true);});
  await test('new world sends optional trimmed name and null template with no implicit start',async()=>{const e=environment();await e.login();e.$('world-name').value='  夏日世界  ';await e.submit();const call=e.calls.find(call=>call.body);assert.equal(call.url,'/api/servers/first/worlds/create');assert.deepEqual(JSON.parse(JSON.stringify(call.body)),{name:'夏日世界',template_id:null});assert.equal(e.$('world-name').value,'');assert.equal(e.calls.some(call=>call.url==='/api/start'),false);});
  await test('map packs default to first supplied template and never offer an empty-world option',async()=>{const e=environment();e.data.templates=[{id:'template-one',name:'官方地图'},{id:'template-two',name:'第二地图'}];await e.login();assert.equal(e.$('world-template-field').hidden,false);assert.equal(e.$('world-template').value,'template-one');assert.equal(e.$('world-template').children.length,2);await e.submit();assert.equal(e.calls.find(call=>call.body).body.template_id,'template-one');});
+ await test('five unchanged polls preserve rows options focus selection scroll and all unchanged control properties',async()=>{
+  const e=environment();e.data.templates=[{id:'first-map',name:'首个模板'},{id:'second-map',name:'第二模板'}];await e.login();
+  const list=e.$('world-list'),row=list.children[1],players=row.children[3].children[0],select=e.$('world-template'),option=select.children[1],name=e.$('world-name');
+  select.value='second-map';name.value='创建中的名称';name.focus();name.setSelectionRange(2,5,'backward');list.scrollTop=147;e.$('world-dialog').scrollTop=319;
+  const watched=[e.$('world-create'),e.$('world-refresh'),e.$('world-state'),select,row,row.children[0],row.children.at(-1)];const writes=watched.map(node=>JSON.stringify(node.writes));
+  for(let index=0;index<5;index++)await e.panel.refresh();
+  assert.equal(list.children[1],row);assert.equal(row.children[3].children[0],players);assert.equal(select.children[1],option);assert.equal(select.value,'second-map');assert.equal(name.value,'创建中的名称');
+  assert.equal(e.document.activeElement,name);assert.deepEqual([name.selectionStart,name.selectionEnd,name.selectionDirection],[2,5,'backward']);assert.equal(list.scrollTop,147);assert.equal(e.$('world-dialog').scrollTop,319);
+  assert.deepEqual(watched.map(node=>JSON.stringify(node.writes)),writes);
+ });
+ await test('background reads keep actions stable while explicit refresh shows bounded loading',async()=>{
+  const e=environment();await e.login();const pending=deferred();e.route=()=>pending.promise;const task=e.panel.refresh();
+  assert.equal(e.$('world-create').disabled,false);assert.equal(e.$('world-refresh').disabled,false);assert.equal(e.$('world-state').hidden,true);
+  pending.resolve(structuredClone(e.data));await task;
+  const manual=deferred();e.route=()=>manual.promise;e.$('world-refresh').onclick();assert.equal(e.$('world-create').disabled,true);assert.match(e.$('world-state').textContent,/正在读取/);
+  manual.resolve(structuredClone(e.data));await settle();assert.equal(e.$('world-create').disabled,false);
+ });
+ await test('temporary polling failure preserves last validated rows and form then recovers permissions',async()=>{
+  const e=environment();await e.login();const row=e.$('world-list').children[1];e.$('world-name').value='不要清除';e.route=()=>{throw new Error('暂时离线');};
+  await e.panel.refresh();assert.equal(e.$('world-list').children[1],row);assert.equal(e.$('world-name').value,'不要清除');assert.equal(e.$('world-create').disabled,true);
+  e.route=()=>structuredClone(e.data);await e.panel.refresh();assert.equal(e.$('world-list').children[1],row);assert.equal(e.$('world-create').disabled,false);
+ });
+ await test('real list template current and permission changes apply while surviving IDs keep their nodes',async()=>{
+  const e=environment();e.data.templates=[{id:'first-map',name:'旧名称'},{id:'remove-map',name:'将删除'}];await e.login();
+  const row=e.$('world-list').children[1],option=e.$('world-template').children[0];e.data.current_id='2';e.data.worlds=[{...e.data.worlds[1],name:'更新名称'},world(3,'新增世界')];e.data.can_manage=false;
+  e.data.templates=[{id:'new-map',name:'新模板'},{id:'first-map',name:'修改后的模板'}];await e.panel.refresh();
+  assert.equal(e.$('world-list').children.length,2);assert.equal(e.$('world-list').children[0],row);assert.match(row.children[0].textContent,/更新名称/);assert.equal(row.children.at(-1).textContent,'当前存档');assert.match(e.text(),/新增世界/);assert.doesNotMatch(e.text(),/原世界/);assert.equal(e.$('world-create').disabled,true);
+  assert.equal(e.$('world-template').children[1],option);assert.equal(option.textContent,'修改后的模板');assert.equal(e.$('world-template').children.length,2);
+ });
+ await test('a GET issued before a world mutation cannot overwrite the authoritative result',async()=>{
+  const e=environment();await e.login();const pending=deferred(),old=structuredClone(e.data);let waiting=true;
+  e.route=(url,body)=>{if(body){e.data.current_id='2';return{message:'切换成功'};}if(waiting){waiting=false;return pending.promise;}return structuredClone(e.data);};
+  const background=e.panel.refresh();await e.switch();assert.equal(e.$('world-list').children[1].children.at(-1).textContent,'当前存档');pending.resolve(old);await background;
+  assert.equal(e.$('world-list').children[1].children.at(-1).textContent,'当前存档');
+ });
  await test('name bounds invalid templates and control characters reject before POST',async()=>{for(const name of ['x'.repeat(81),'test\nname']){const e=environment();await e.login();e.$('world-name').value=name;await e.submit();assert.equal(e.calls.length,1);assert.equal(e.$('notice-banner').hidden,false);}const e=environment();e.data.templates=[{id:'safe',name:'map'}];await e.login();e.$('world-template').value='../escape';await e.submit();assert.equal(e.calls.length,1);});
  await test('mutation busy state blocks duplicate creation switching refresh and reopening',async()=>{const e=environment();await e.login();const pending=deferred();e.route=(url,body)=>body?pending.promise:structuredClone(e.data);const task=e.submit();assert.equal(e.panel.isBusy(),true);assert.equal(e.$('world-create').textContent,'正在创建…');await e.submit();await e.switch();await e.panel.refresh();e.panel.open('first');assert.equal(e.calls.length,2);pending.resolve({message:'done'});await task;assert.equal(e.panel.isBusy(),false);assert.equal(e.changes,2);assert.equal(e.$('world-create').textContent,'新建并切换');});
  await test('concurrent start shutdown or delete blocks creation even through direct form handlers',async()=>{const e=environment();await e.login();e.blocked=true;e.panel.updateControls();await e.submit();await e.switch();assert.equal(e.calls.length,1);assert.equal(e.$('world-create').disabled,true);});

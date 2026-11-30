@@ -519,9 +519,13 @@ function renderServers(servers) {
       const actions = document.createElement('div'), start = document.createElement('button'), logs = document.createElement('button'), download = document.createElement('a');
       const stop = document.createElement('button'), remove = document.createElement('button'), worlds = document.createElement('button'), gateway = document.createElement('button'), shutdownInfo = document.createElement('p');
       const selector = document.createElement('a'), selectorHint = document.createElement('p');
+      const downloadsRow = document.createElement('div'), worldsRow = document.createElement('div');
+      const downloadLabel = document.createElement('span'), downloadMeta = document.createElement('small');
       status.className = 'state'; port.className = 'port'; actions.className = 'card-actions'; logs.className = 'secondary';
       logs.textContent = '查看日志'; start.type = logs.type = 'button';
       download.className = 'client-download';
+      downloadsRow.className = 'card-downloads'; worldsRow.className = 'card-world-actions';
+      downloadLabel.className = 'download-label'; downloadMeta.className = 'download-meta'; download.append(downloadLabel, downloadMeta);
       selector.className = 'client-download selector-download'; selector.hidden = true;
       selectorHint.className = 'hint selector-help'; selectorHint.hidden = true;
       selectorHint.textContent = '已有客户端：将选档组件 JAR 放入 CurseForge 实例的 mods 文件夹，然后重启客户端。';
@@ -529,14 +533,15 @@ function renderServers(servers) {
       remove.type = 'button'; remove.className = 'server-delete-button'; remove.textContent = '删除服务器'; remove.hidden = true;
       worlds.type = 'button'; worlds.className = 'secondary world-open'; worlds.textContent = '世界存档';
       gateway.type = 'button'; gateway.className = 'secondary gateway-open'; gateway.textContent = '存档入口';
-      entry = {card, title, status, port, start, logs, download, selector, selectorHint, stop, remove, worlds, gateway, shutdownInfo, server}; cards.set(server.id, entry);
+      entry = {card, title, status, port, actions, start, logs, download, downloadLabel, downloadMeta, downloadsRow, selector, selectorHint, stop, remove, worlds, gateway, worldsRow, shutdownInfo, server}; cards.set(server.id, entry);
       start.onclick = () => startServer(server.id);
       logs.onclick = () => selectLogs(server.id);
       stop.onclick = () => shutdownServer(server.id);
       remove.onclick = () => deleteServer(server.id);
       worlds.onclick = () => { if (authenticated && !launchBusy && !shutdownBusy && !serverDeleteBusy && !worldBusy() && !gatewayBusy() && window.WorldPanel) window.WorldPanel.open(server.id); };
       gateway.onclick = () => { if (authenticated && !launchBusy && !shutdownBusy && !serverDeleteBusy && !worldBusy() && !gatewayBusy() && window.GatewayPanel) window.GatewayPanel.open(server.id); };
-      actions.append(start, logs, stop, download, selector, remove, worlds, gateway); card.append(title, status, port, shutdownInfo, actions, selectorHint); $('cards').append(card);
+      downloadsRow.append(download, selector); worldsRow.append(worlds, gateway);
+      actions.append(start, logs, stop, downloadsRow, remove, worldsRow); card.append(title, status, port, shutdownInfo, actions, selectorHint); $('cards').append(card);
     }
     entry.server = server;
     observeGatewayFailure(server);
@@ -552,8 +557,9 @@ function renderServers(servers) {
     entry.title.textContent = server.name; entry.status.textContent = server.label;
     entry.status.className = 'state ' + server.state; entry.port.textContent = '游戏端口 ' + server.port + ' · RCON ' + (server.rcon_port || server.port + 20);
     entry.start.textContent = server.can_start ? '启动服务器' : server.label;
-    renderDownload(entry.download, server.client, server.id, false);
+    const clientAvailable = renderDownload(entry, server.client, server.id);
     renderClientSelector(entry);
+    entry.download.hidden = !clientAvailable && !entry.selector.hidden;
   }
   for (const [id, entry] of cards) {
     if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); observedGatewayFailures.delete(id); pendingGatewayLaunches.delete(id); }
@@ -579,25 +585,32 @@ function renderClientSelector(entry) {
   }
 }
 
-function renderDownload(element, metadata, id) {
+function renderDownload(entry, metadata, id) {
+  const element = entry.download;
   const prefix = '/api/downloads/';
   if (/^[a-z0-9-]{1,40}$/.test(id || '') && metadata && metadata.download_url === prefix + id &&
       Number.isFinite(metadata.size) && metadata.size > 0) {
     element.href = metadata.download_url; element.download = '';
-    element.textContent = '下载客户端 · CurseForge · ' + sizeLabel(metadata.size);
+    entry.downloadLabel.textContent = '下载客户端';
+    entry.downloadMeta.textContent = 'CurseForge · ' + sizeLabel(metadata.size); entry.downloadMeta.hidden = false;
+    element.setAttribute('aria-label', '下载客户端 · ' + entry.downloadMeta.textContent);
     element.title = String(metadata.name || '') + (metadata.version ? ' ' + String(metadata.version) : '');
     element.removeAttribute('aria-disabled');
+    return true;
   } else {
     element.removeAttribute('href'); element.removeAttribute('download');
     element.setAttribute('aria-disabled', 'true');
-    element.textContent = '客户端暂不可用'; element.title = '';
+    entry.downloadLabel.textContent = '客户端暂不可用'; entry.downloadMeta.textContent = ''; entry.downloadMeta.hidden = true;
+    element.setAttribute('aria-label', '客户端暂不可用'); element.title = '';
+    return false;
   }
 }
 
 async function refreshStatus(force = false) {
   if (!authenticated) return false;
   if (statusBusy) { if (force) statusQueued = true; return statusTask; }
-  statusBusy = true; $('refresh-status').disabled = true;
+  statusBusy = true;
+  if (force) $('refresh-status').disabled = true;
   const version = authVersion;
   statusTask = (async () => {
   try {
@@ -618,7 +631,8 @@ async function refreshStatus(force = false) {
     }
     return false;
   } finally {
-    statusBusy = false; $('refresh-status').disabled = false;
+    statusBusy = false;
+    if (force) $('refresh-status').disabled = false;
     if (statusQueued) { statusQueued = false; void refreshStatus(); }
   }
   })();
@@ -757,7 +771,8 @@ function selectLogs(id) {
 async function refreshLogs(force = false) {
   if (!authenticated || !selectedLog || (!force && !$('auto-logs').checked)) return;
   if (logsBusy) { if (force) logsQueued = true; return; }
-  logsBusy = true; $('refresh-logs').disabled = true;
+  logsBusy = true;
+  if (force) $('refresh-logs').disabled = true;
   const id = selectedLog, version = logVersion, auth = authVersion;
   try {
     const data = await request('/api/logs/' + encodeURIComponent(id));
@@ -776,7 +791,8 @@ async function refreshLogs(force = false) {
     if (error.status === 401) { loggedIn(false); message('登录已过期，请重新登录。'); }
     else message(error.message + ' 将自动重试。', 0, {key:'logs-error:' + id,kind:'error'});
   } finally {
-    logsBusy = false; $('refresh-logs').disabled = false;
+    logsBusy = false;
+    if (force) $('refresh-logs').disabled = false;
     if (logsQueued) { logsQueued = false; void refreshLogs(true); }
   }
 }
