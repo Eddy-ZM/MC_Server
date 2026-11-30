@@ -46,6 +46,41 @@ class UserHTTPTests(test_panel.Fixture):
         code,data,_=self.request('GET','/api/status');self.assertEqual(code,200)
         self.assertEqual(data['user']['username'],'PlayerOne');self.assertEqual(data['user']['role'],'user')
 
+    def test_server_deletion_requires_login_current_admin_and_csrf(self):
+        with mock.patch.object(self.app,'delete_server') as delete:
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],401)
+            self.login_user('PlayerOne')
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],403)
+            self.login_user()
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'},{'X-CSRF-Token':'wrong'})[0],403)
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'},{'Origin':'https://attacker.invalid'})[0],403)
+            delete.assert_not_called()
+
+    def test_admin_server_deletion_exact_schema_and_trusted_actor(self):
+        actor=self.login_user()
+        with mock.patch.object(self.app,'delete_server',return_value=(200,{'message':'done','backup_name':'example'})) as delete:
+            for payload in ({},{'id':['first']},{'id':'../first'},{'id':'first','role':'admin'},
+                            {'id':'first','backup_root':'D:\\elsewhere'}):
+                self.assertEqual(self.request('POST','/api/servers/delete',payload)[0],400)
+            delete.assert_not_called()
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],200)
+            delete.assert_called_once_with('first',actor['id'])
+
+    def test_demoted_admin_cannot_use_existing_session_to_delete_server(self):
+        player=self.login_user('PlayerOne')
+        self.store.set_role(player['id'],'admin')
+        with mock.patch.object(self.app,'delete_server',return_value=(409,{'error':'running'})) as delete:
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],409)
+            self.store.set_role(player['id'],'user');delete.reset_mock()
+            self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],403)
+            delete.assert_not_called()
+
+    def test_server_delete_unexpected_failure_does_not_expose_paths(self):
+        self.login_user()
+        with mock.patch.object(self.app,'delete_server',side_effect=OSError('private-path-secret')),mock.patch.object(panel,'LOG'):
+            code,data,_=self.request('POST','/api/servers/delete',{'id':'first'})
+        self.assertEqual(code,503);self.assertNotIn('private-path-secret',json.dumps(data))
+
     def test_only_admin_can_create_delete_or_see_private_profile_fields(self):
         player=self.login_user('PlayerOne')
         self.assertTrue(all(set(u)=={'id','username'} for u in self.request('GET','/api/users')[1]['users']))

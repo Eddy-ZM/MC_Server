@@ -723,6 +723,116 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.routes.set('/api/logs/first',()=>response({error:'logs fixture unavailable'},503));
     await env.context.refreshLogs(true);assert.equal(env.$('notice-banner').hidden,false);
   });
+  await test('server deletion controls are administrator-only and direct ordinary or anonymous calls never request deletion',async()=>{
+    const env=makeEnvironment();await settle();assert.equal(env.get("cards.get('first').remove.hidden"),true);
+    await env.context.deleteServer('first');assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,0);assert.equal(env.confirms.length,0);
+    const admin=await adminEnvironment();const first=admin.get("cards.get('first').remove");
+    assert.equal(first.hidden,false);assert.equal(first.disabled,false);assert.equal(first.textContent,'删除服务器');
+    await admin.context.refreshStatus();await admin.context.refreshStatus();assert.equal(admin.get("cards.get('first').remove"),first);
+    assert.equal(admin.get("cards.get('first').card.children[4].children.filter(child=>child.textContent==='删除服务器').length"),1);
+    admin.user={...admin.user,role:'user'};admin.context.loggedIn(true,admin.user);
+    assert.equal(first.hidden,true);await admin.context.deleteServer('first');
+    assert.equal(admin.calls.filter(call=>call.url==='/api/servers/delete').length,0);
+    admin.context.loggedIn(false);await admin.context.deleteServer('first');assert.equal(admin.get('cards.size'),0);
+    assert.equal(admin.calls.filter(call=>call.url==='/api/servers/delete').length,0);
+  });
+  await test('server deletion requires a definitely stopped startable state and no shutdown plan',async()=>{
+    const env=await adminEnvironment();
+    for(const server of [
+      {...env.server('first',false,'running'),can_stop:true},env.server('first',false,'starting'),
+      env.server('first',true,'unknown'),env.server('first',false,'stopped'),
+      {...env.server('first'),shutdown:{status:'scheduled',deadline:Date.now()/1000+60}},
+      {...env.server('first'),shutdown:{status:'stopping',deadline:Date.now()/1000}},
+    ]){
+      env.servers[0]=server;await env.context.refreshStatus();assert.equal(env.get("cards.get('first').remove.disabled"),true);
+      await env.context.deleteServer('first');
+    }
+    assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,0);assert.equal(env.confirms.length,0);
+    env.servers[0]=env.server('first',true,'ended');await env.context.refreshStatus();assert.equal(env.get("cards.get('first').remove.disabled"),false);
+  });
+  await test('server deletion confirmation names the selected server and backup folder and cancellation sends nothing',async()=>{
+    const env=await adminEnvironment();env.confirmValue=false;
+    await env.context.deleteServer('first');assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,0);
+    assert.match(env.confirms[0],/First Server/);assert.ok(env.confirms[0].includes('D:\\MinecraftServer_Backup'));
+    assert.equal(env.get('serverDeleteBusy'),false);assert.equal(env.get("cards.get('first').remove.disabled"),false);
+  });
+  await test('confirmed deletion sends only the server ID with CSRF and clears removed cards and late private logs',async()=>{
+    const env=await adminEnvironment(),pending=deferred();
+    env.routes.set('/api/logs/first',()=>pending.promise);env.context.selectLogs('first');
+    env.routes.set('/api/servers/delete',()=>{env.servers=env.servers.filter(server=>server.id!=='first');return response({message:'服务器已删除并保留备份。',backup_name:'First_20261130'});});
+    const before=env.calls.filter(call=>call.url==='/api/status').length;
+    await env.context.deleteServer('first');
+    const calls=env.calls.filter(call=>call.url==='/api/servers/delete');assert.equal(calls.length,1);
+    assert.equal(calls[0].options.method,'POST');assert.deepEqual(JSON.parse(calls[0].options.body),{id:'first'});
+    assert.equal(calls[0].options.headers['X-CSRF-Token'],'csrf-fixture');assert.equal(calls[0].options.credentials,'same-origin');
+    assert.equal(env.get("cards.has('first')"),false);assert.equal(env.get('selectedLog'),null);
+    assert.equal(env.$('log-viewer').hidden,true);assert.equal(env.$('log-text').textContent,'');assert.equal(env.$('log-info').textContent,'');
+    assert.ok(env.calls.filter(call=>call.url==='/api/status').length>before);
+    pending.resolve(response({text:'PRIVATE_DELETED_SERVER_LOG',exists:true}));await settle();assert.equal(env.$('log-text').textContent,'');
+    assert.equal(env.$('notice-text').textContent,'服务器已删除并保留备份。');
+    const expiry=[...env.timers.values()].find(timer=>timer.milliseconds===3000);assert.ok(expiry);expiry.callback();assert.equal(env.$('notice-banner').hidden,true);
+    assert.equal(env.get('serverDeleteBusy'),false);assert.equal(env.get('deletingServerId'),null);
+  });
+  await test('deletion waits up to sixty seconds while ordinary status requests retain their ten-second timeout',async()=>{
+    const env=await adminEnvironment();env.routes.set('/api/servers/delete',hanging);
+    const deletion=env.context.deleteServer('first');
+    const deletionCall=env.calls.find(call=>call.url==='/api/servers/delete');
+    const deletionTimer=[...env.timers.values()].find(timer=>timer.milliseconds===60000);
+    assert.ok(deletionTimer);assert.equal(deletionCall.options.signal.aborted,false);
+    assert.equal([...env.timers.values()].some(timer=>timer.milliseconds===10000),false);
+    assert.equal(env.get("cards.get('first').remove.textContent"),'正在备份…');
+    env.routes.set('/api/status',hanging);const status=env.context.refreshStatus();env.fireTimeout();await status;
+    assert.equal(deletionCall.options.signal.aborted,false);assert.equal(env.get('serverDeleteBusy'),true);
+    assert.equal(env.get("cards.get('first').remove.textContent"),'正在备份…');
+    env.routes.delete('/api/status');deletionTimer.callback();await deletion;
+    assert.equal(deletionCall.options.signal.aborted,true);assert.equal(env.get('serverDeleteBusy'),false);assert.equal(env.get('deletingServerId'),null);
+    assert.equal(env.get("cards.has('first')"),true);assert.equal(env.get("cards.get('first').remove.textContent"),'删除服务器');
+    assert.equal(env.get("cards.get('first').remove.disabled"),false);assert.match(env.$('notice-text').textContent,/结果暂时未知/);
+    assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,1);
+    assert.equal([...env.timers.values()].some(timer=>timer.milliseconds===60000),false);
+  });
+  await test('deletion blocks duplicate requests and concurrent start or shutdown actions until the request finishes',async()=>{
+    const env=await adminEnvironment(),pending=deferred();env.routes.set('/api/servers/delete',()=>pending.promise);
+    const task=env.context.deleteServer('first');await env.context.deleteServer('first');await env.context.deleteServer('second');
+    await env.context.startServer('second');await env.context.shutdownServer('second');
+    assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,1);
+    assert.equal(env.calls.filter(call=>call.url==='/api/start'||call.url==='/api/shutdown').length,0);
+    assert.equal(env.get('serverDeleteBusy'),true);assert.equal(env.get("cards.get('second').start.disabled"),true);assert.equal(env.get("cards.get('second').remove.disabled"),true);
+    assert.equal(env.get("cards.get('first').remove.textContent"),'正在备份…');assert.equal(env.get("cards.get('second').remove.textContent"),'删除服务器');
+    pending.resolve(response({error:'服务器仍在运行，不能删除'},409));await task;
+    assert.equal(env.get('serverDeleteBusy'),false);assert.equal(env.get("cards.has('first')"),true);
+    assert.match(env.$('notice-text').textContent,/仍在运行/);assert.equal(env.get("cards.get('first').remove.disabled"),false);
+    assert.equal(env.get("cards.get('first').remove.textContent"),'删除服务器');assert.equal(env.get('deletingServerId'),null);
+  });
+  await test('a pending start or shutdown prevents deletion of another card',async()=>{
+    const starting=await adminEnvironment(),start=deferred();starting.routes.set('/api/start',()=>start.promise);
+    const startTask=starting.context.startServer('first');await starting.context.deleteServer('second');
+    assert.equal(starting.calls.filter(call=>call.url==='/api/servers/delete').length,0);
+    start.resolve(response({message:'启动中'}));await startTask;await settle();
+    const stopping=await adminEnvironment(),stop=deferred();stopping.servers[0]={...stopping.server('first',false,'running'),can_stop:true};await stopping.context.refreshStatus();
+    stopping.routes.set('/api/shutdown',()=>stop.promise);const stopTask=stopping.context.shutdownServer('first');await stopping.context.deleteServer('second');
+    assert.equal(stopping.calls.filter(call=>call.url==='/api/servers/delete').length,0);
+    stop.resolve(response({status:'scheduled',deadline:Date.now()/1000+60,message:'已预约'}));await stopTask;
+  });
+  await test('backup rejection keeps the server and shows a transient error without automatic retries',async()=>{
+    const env=await adminEnvironment();env.routes.set('/api/servers/delete',()=>response({error:'备份失败，服务器保留'},409));
+    await env.context.deleteServer('first');assert.equal(env.get("cards.has('first')"),true);assert.equal(env.get('serverDeleteBusy'),false);
+    assert.match(env.$('notice-text').textContent,/备份失败/);const timer=[...env.timers.values()].find(item=>item.milliseconds===3000);assert.ok(timer);timer.callback();
+    assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.calls.filter(call=>call.url==='/api/servers/delete').length,1);
+    await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
+  });
+  await test('expired deletion sessions clear private state while a late response cannot affect a new login',async()=>{
+    const env=await adminEnvironment();env.routes.set('/api/servers/delete',()=>response({error:'请先登录'},401));
+    await env.context.deleteServer('first');assert.equal(env.get('authenticated'),false);assert.equal(env.get('cards.size'),0);assert.equal(env.get('serverDeleteBusy'),false);
+    const late=await adminEnvironment(),pending=deferred();late.routes.set('/api/servers/delete',()=>pending.promise);
+    const task=late.context.deleteServer('first');late.context.loggedIn(false);late.get("authVersion++; loggedIn(true,{id:'new-player',username:'NewPlayer',role:'user'});");
+    pending.resolve(response({message:'OLD_DELETE_RESULT'}));await task;assert.equal(late.get('currentUser.id'),'new-player');assert.notEqual(late.$('notice-text').textContent,'OLD_DELETE_RESULT');
+  });
+  await test('status removal by another administrator also clears the selected server log',async()=>{
+    const env=makeEnvironment();await settle();env.context.selectLogs('first');await settle();assert.equal(env.$('log-viewer').hidden,false);
+    env.servers=env.servers.filter(server=>server.id!=='first');await env.context.refreshStatus();
+    assert.equal(env.get('selectedLog'),null);assert.equal(env.$('log-viewer').hidden,true);assert.equal(env.$('log-text').textContent,'');
+  });
   await test('visible tab refreshes status and UI includes readonly log and author footer', async () => {
     const env = makeEnvironment(); await settle(); const before = env.calls.filter(call => call.url === '/api/status').length;
     env.events.get('visibilitychange')(); await settle();

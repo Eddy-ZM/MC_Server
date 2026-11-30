@@ -22,6 +22,8 @@ OFFICIAL_HOSTS = {'piston-meta.mojang.com','piston-data.mojang.com','launchermet
                   'maven.fabricmc.net','meta.fabricmc.net','maven.quiltmc.org',
                   'api.modrinth.com','cdn.modrinth.com','api.curseforge.com',
                   'mediafilez.forgecdn.net','media.forgecdn.net','edge.forgecdn.net'}
+CURSEFORGE_AUTH_HOSTS = {'api.curseforge.com','mediafilez.forgecdn.net',
+                         'media.forgecdn.net','edge.forgecdn.net'}
 _runtime_lock = threading.RLock()
 
 
@@ -41,10 +43,20 @@ def checked_url(url):
 class OfficialRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,request,fp,code,msg,headers,newurl):
         checked_url(newurl)
-        return super().redirect_request(request,fp,code,msg,headers,newurl)
+        redirected=super().redirect_request(request,fp,code,msg,headers,newurl)
+        if redirected is not None:
+            # urllib copies ordinary headers across hosts. Keep credentials
+            # only between exact, trusted CurseForge API/CDN endpoints.
+            key=request.get_header('X-api-key')
+            for name in list(redirected.headers):
+                if name.lower()=='x-api-key':redirected.remove_header(name)
+            if (key and urllib.parse.urlsplit(request.full_url).hostname in CURSEFORGE_AUTH_HOSTS
+                    and urllib.parse.urlsplit(newurl).hostname in CURSEFORGE_AUTH_HOSTS):
+                redirected.add_header('x-api-key',key)
+        return redirected
 
 
-def fetch(url,destination,hashes=None,max_size=2*1024**3):
+def fetch(url,destination,hashes=None,max_size=2*1024**3,*,curseforge_api_key=''):
     checked_url(url)
     destination=Path(destination)
     verified_hashes={}
@@ -78,6 +90,8 @@ def fetch(url,destination,hashes=None,max_size=2*1024**3):
     if temporary.is_symlink() or temporary.exists() and getattr(temporary.lstat(),'st_file_attributes',0)&0x400:
         raise PackError('下载临时文件不可使用重解析路径')
     request=urllib.request.Request(url,headers={'User-Agent':'MinecraftStartPanel/2.0 (private modpack import)'})
+    if curseforge_api_key and urllib.parse.urlsplit(url).hostname in CURSEFORGE_AUTH_HOSTS:
+        request.add_header('x-api-key',curseforge_api_key)
     try:
         with opener.open(request,timeout=60) as response,temporary.open('wb') as output:
             final_url=response.geturl() if hasattr(response,'geturl') else url
@@ -310,8 +324,10 @@ def materialize_manifest(analysis,extracted,destination,cache,notify):
             if matches_file(target,hashes,meta.get('fileLength'),jar=True):
                 notify('使用包内已有 CurseForge 模组 '+filename)
                 continue
+            if not meta.get('downloadUrl'):
+                raise PackError('该 CurseForge 模组未提供第三方下载地址；请从作者页面下载对应文件并放入完整客户端后重试')
             notify(f'正在获取 CurseForge 模组 {index}/{len(references)}')
-            artifact=fetch(meta['downloadUrl'],Path(cache)/'mod-files'/f'cf-{project}-{file_id}.jar',hashes)
+            artifact=fetch(meta['downloadUrl'],Path(cache)/'mod-files'/f'cf-{project}-{file_id}.jar',hashes,curseforge_api_key=key)
             (Path(destination)/'mods').mkdir(exist_ok=True)
             shutil.copy2(artifact,Path(destination)/'mods'/filename)
 

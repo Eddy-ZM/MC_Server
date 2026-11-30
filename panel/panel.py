@@ -27,6 +27,7 @@ from log_encoding import decode_log_bytes
 from device_binding import DeviceBindings, DeviceBoundError, DeviceLimitError
 from tailscale_devices import TailscaleDevices, DeviceIdentityUnavailable
 from remembered_sessions import RememberedSessions
+from server_delete import ServerDeletion, recover_pending
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -518,6 +519,11 @@ class Application:
                 self._imports = ImportService(self.config, self.manager, config_path=BASE/'config.json')
             return self._imports
 
+    def delete_server(self, key, actor_id):
+        with self.action_lock:
+            return ServerDeletion(self.manager, self.shutdowns, self.downloads,
+                                  BASE/'config.json').delete(key, actor_id)
+
     def allowed_client(self, address):
         ip = ipaddress.ip_address(address)
         return ip.is_loopback or ip in self.network
@@ -846,6 +852,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.respond(400, {'error': str(error)})
             except OSError:
                 return self.respond(500, {'error': '用户数据暂时无法保存'})
+        if self.path == '/api/servers/delete':
+            if not self.app.users:
+                return self.respond(403, {'error':'只有管理员可以删除服务器'})
+            with self.app.users.lock:
+                actor = self.app.users.get(session.get('user_id'))
+                if not actor or actor['role'] != 'admin':
+                    return self.respond(403, {'error':'只有管理员可以删除服务器'})
+                if (set(payload) != {'id'} or not isinstance(payload['id'],str) or
+                        not re.fullmatch('[a-z0-9-]{1,40}',payload['id'])):
+                    return self.respond(400, {'error':'请求格式不正确'})
+                try:
+                    code, result = self.app.delete_server(payload['id'], actor['id'])
+                except Exception:
+                    LOG.exception('Server deletion request failed')
+                    return self.respond(503, {'error':'删除暂时无法完成，请稍后重试'})
+            return self.respond(code, result)
         import_start = re.fullmatch(r'/api/imports/([a-f0-9]{32})/start', self.path)
         if self.path == '/api/imports' or import_start:
             if ((import_start and payload != {}) or
@@ -937,6 +959,8 @@ def main():
     from logging.handlers import RotatingFileHandler
     handler = RotatingFileHandler(BASE / 'panel.log', maxBytes=1000000, backupCount=2, encoding='utf-8')
     logging.basicConfig(level=logging.INFO, handlers=[handler], format='%(asctime)s %(levelname)s %(message)s')
+    recover_pending(BASE/'config.json', BASE/'state.json', BASE/'shutdowns.json',
+                    Path(r'D:\MinecraftClientDownloads')/'catalog.json')
     config = json.loads((BASE / 'config.json').read_text('utf-8-sig'))
     manager = Manager(config)
     # Local owner-supplied directories become fixed registered entries before

@@ -1,6 +1,7 @@
 'use strict';
 let csrf = '', authenticated = false, launchBusy = false, authVersion = 0;
 let shutdownBusy = false;
+let serverDeleteBusy = false, deletingServerId = null;
 let loginBusy = false, statusTask = null;
 let sessionRestoreVersion = 0;
 let passwordBusy = false, passwordDialogVersion = 0;
@@ -73,9 +74,9 @@ function deviceInformation() {
   return device;
 }
 
-async function request(path, body) {
+async function request(path, body, timeoutMs = 10000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const options = {cache: 'no-store', credentials: 'same-origin', signal: controller.signal};
   if (body !== undefined) Object.assign(options, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf}, body: JSON.stringify(body)});
   try {
@@ -130,6 +131,7 @@ function loggedIn(active, user) {
     window.ImportPanel.setCsrf(csrf);
     window.ImportPanel.setAuthenticated(active);
   }
+  updateButtons();
 }
 
 function clearPasswordFields() {
@@ -380,14 +382,24 @@ async function deleteUser(user) {
   finally { userActionBusy = false; }
 }
 
+function canDeleteServer(server) {
+  const plan = server.shutdown;
+  return Boolean(server.can_start && ['stopped','ended'].includes(server.state) && !server.can_stop &&
+    !(plan && ['scheduled','stopping'].includes(plan.status)));
+}
+
 function updateButtons() {
+  const admin = Boolean(authenticated && currentUser && currentUser.role === 'admin');
   for (const entry of cards.values()) {
     const plan = entry.server.shutdown;
     const pending = plan && ['scheduled', 'stopping'].includes(plan.status);
-    entry.start.disabled = launchBusy || shutdownBusy || pending || !entry.server.can_start;
+    entry.start.disabled = launchBusy || shutdownBusy || serverDeleteBusy || pending || !entry.server.can_start;
     entry.stop.hidden = !(entry.server.state === 'running' || entry.server.can_stop || pending);
     entry.stop.textContent = plan && plan.status === 'scheduled' ? '取消关服' : plan && plan.status === 'stopping' ? '正在关服…' : '关服';
-    entry.stop.disabled = launchBusy || shutdownBusy || (plan && plan.status === 'stopping') || !(plan && plan.status === 'scheduled') && !entry.server.can_stop;
+    entry.stop.disabled = launchBusy || shutdownBusy || serverDeleteBusy || (plan && plan.status === 'stopping') || !(plan && plan.status === 'scheduled') && !entry.server.can_stop;
+    entry.remove.hidden = !admin;
+    entry.remove.textContent = serverDeleteBusy && deletingServerId === entry.server.id ? '正在备份…' : '删除服务器';
+    entry.remove.disabled = !admin || launchBusy || shutdownBusy || serverDeleteBusy || !canDeleteServer(entry.server);
   }
   refreshShutdownCountdown();
 }
@@ -415,16 +427,18 @@ function renderServers(servers) {
     if (!entry) {
       const card = document.createElement('article'), title = document.createElement('h2'), status = document.createElement('p'), port = document.createElement('p');
       const actions = document.createElement('div'), start = document.createElement('button'), logs = document.createElement('button'), download = document.createElement('a');
-      const stop = document.createElement('button'), shutdownInfo = document.createElement('p');
+      const stop = document.createElement('button'), remove = document.createElement('button'), shutdownInfo = document.createElement('p');
       status.className = 'state'; port.className = 'port'; actions.className = 'card-actions'; logs.className = 'secondary';
       logs.textContent = '查看日志'; start.type = logs.type = 'button';
       download.className = 'client-download';
       stop.type = 'button'; stop.className = 'shutdown-button'; shutdownInfo.className = 'shutdown-info';
-      entry = {card, title, status, port, start, logs, download, stop, shutdownInfo, server}; cards.set(server.id, entry);
+      remove.type = 'button'; remove.className = 'server-delete-button'; remove.textContent = '删除服务器'; remove.hidden = true;
+      entry = {card, title, status, port, start, logs, download, stop, remove, shutdownInfo, server}; cards.set(server.id, entry);
       start.onclick = () => startServer(server.id);
       logs.onclick = () => selectLogs(server.id);
       stop.onclick = () => shutdownServer(server.id);
-      actions.append(start, logs, stop, download); card.append(title, status, port, shutdownInfo, actions); $('cards').append(card);
+      remove.onclick = () => deleteServer(server.id);
+      actions.append(start, logs, stop, download, remove); card.append(title, status, port, shutdownInfo, actions); $('cards').append(card);
     }
     entry.server = server;
     const plan = server.shutdown, planKey = plan ? server.id + ':' + plan.deadline : '';
@@ -442,7 +456,7 @@ function renderServers(servers) {
     renderDownload(entry.download, server.client, server.id, false);
   }
   for (const [id, entry] of cards) {
-    if (!present.has(id)) { entry.card.remove(); cards.delete(id); }
+    if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); }
   }
   updateButtons();
 }
@@ -535,7 +549,7 @@ async function restoreSession(foreground = true) {
 
 async function startServer(id) {
   const entry = cards.get(id);
-  if (launchBusy || shutdownBusy || !authenticated || !entry || !entry.server.can_start) return;
+  if (launchBusy || shutdownBusy || serverDeleteBusy || !authenticated || !entry || !entry.server.can_start) return;
   const server = entry.server;
   if (!window.confirm('确定启动“' + server.name + '”吗？\n\n启动整合包需要几分钟，请不要重复点击。')) return;
   launchBusy = true; updateButtons();
@@ -556,7 +570,7 @@ async function startServer(id) {
 
 async function shutdownServer(id) {
   const entry = cards.get(id);
-  if (!authenticated || launchBusy || shutdownBusy || !entry) return;
+  if (!authenticated || launchBusy || shutdownBusy || serverDeleteBusy || !entry) return;
   const plan = entry.server.shutdown;
   const cancelling = plan && plan.status === 'scheduled';
   if (!cancelling && (!entry.server.can_stop || plan && plan.status === 'stopping')) return;
@@ -576,6 +590,34 @@ async function shutdownServer(id) {
   } finally {
     shutdownBusy = false; updateButtons();
     if (version === authVersion) await refreshStatus(true);
+  }
+}
+
+function clearServerLogs(id) {
+  if (selectedLog !== id) return;
+  selectedLog = null; logVersion++;
+  $('log-viewer').hidden = true; $('log-text').textContent = ''; $('log-info').textContent = '';
+  $('log-title').textContent = '只读日志';
+}
+
+async function deleteServer(id) {
+  const entry = cards.get(id);
+  if (!authenticated || !currentUser || currentUser.role !== 'admin' || serverDeleteBusy || launchBusy || shutdownBusy || !entry || !canDeleteServer(entry.server)) return;
+  if (!window.confirm('将服务器移出列表并备份到 D:\\MinecraftServer_Backup，确定删除“' + entry.server.name + '”吗？')) return;
+  serverDeleteBusy = true; deletingServerId = id; updateButtons();
+  const version = authVersion;
+  try {
+    const result = await request('/api/servers/delete', {id}, 60000);
+    if (version !== authVersion || !authenticated) return;
+    clearServerLogs(id); entry.card.remove(); cards.delete(id);
+    message(result.message || '服务器已删除并保留备份。', 0, {kind:'success'});
+  } catch (error) {
+    if (version !== authVersion || !authenticated) return;
+    if (error.status === 401) loggedIn(false);
+    message(error.timeout ? '删除请求超时，结果暂时未知。请刷新服务器列表核实，请勿重复提交。' : error.message, 0, {kind:'error'});
+  } finally {
+    serverDeleteBusy = false; deletingServerId = null; updateButtons();
+    if (version === authVersion && authenticated) await refreshStatus(true);
   }
 }
 

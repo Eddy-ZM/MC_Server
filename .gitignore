@@ -9,6 +9,7 @@ remembered-sessions.json
 worker-config.json
 state.json
 shutdowns.json
+server-delete-pending.json
 inventory-report.json
 curseforge-api-key.txt
 *.pem
