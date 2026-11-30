@@ -2,7 +2,7 @@
 
 管理员登录后点击右上角“后台管理”，可查看并切换维护模式。`/admin` 是管理员专用登录入口；网页外壳能访问不代表拥有后台权限，所有管理 API 仍现场检查账号角色和 CSRF。
 
-开启维护后，普通访问显示 **HTTP 503 Service Unavailable** 和“网站已收到你的请求，但正在进行日常维护，请稍后再试。”，响应包含 `Retry-After: 300` 与 `Cache-Control: no-store`。这符合 [RFC 9110 的 503 维护语义](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.4)。普通用户的启动、关服、下载、上传、状态与日志请求被维护门禁拦截；已经打开的页面收到维护响应后停止轮询并进入维护页。
+开启维护后，普通访问显示 **HTTP 503 Service Unavailable** 和“Your request has been received. The website is undergoing routine maintenance. Please try again later.”，响应包含 `Retry-After: 300` 与 `Cache-Control: no-store`。这符合 [RFC 9110 的 503 维护语义](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.4)。普通用户的启动、关服、下载、上传、状态与日志请求被维护门禁拦截；已经打开的页面收到维护响应后停止轮询并进入维护页。
 
 管理员已有会话仍能使用后台。未登录或持有普通账号 Cookie 的设备可从维护页的“管理员入口”访问 `/admin`，通过专门的管理员列表、会话恢复和登录接口进入；普通账号不能借此获得后台权限。管理员降级、删号或密码变更后仍按现有会话规则即时失权。关闭维护后，普通访问恢复，不需要重启网站。
 

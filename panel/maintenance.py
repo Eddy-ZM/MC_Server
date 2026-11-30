@@ -5,7 +5,7 @@ import threading
 
 from gateway_security import plain, read, replace
 
-MESSAGE = '网站已收到你的请求，但正在进行日常维护，请稍后再试。'
+MESSAGE = 'Your request has been received. The website is undergoing routine maintenance. Please try again later.'
 RETRY_AFTER = 300
 _LOCK = threading.RLock()
 _MAX_STATE = 4096

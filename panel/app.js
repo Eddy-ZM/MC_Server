@@ -79,7 +79,7 @@ function deviceInformation() {
 }
 
 function maintenanceFailure() {
-  const error = new Error('网站已收到你的请求，但正在进行日常维护，请稍后再试。');
+  const error = new Error('Your request has been received. The website is undergoing routine maintenance. Please try again later.');
   error.status = 503; error.code = 'maintenance'; return error;
 }
 
