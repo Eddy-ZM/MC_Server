@@ -79,6 +79,14 @@ class PasswordHTTPTests(test_device_routes.DeviceHTTPTests):
         self.app.remembered.save(token,record);self.restart_app()
         self.assertEqual(self.request('GET','/api/session')[0],401)
 
+    def test_full_length_unicode_passwords_can_be_changed_twice(self):
+        self.login_remembered()
+        first='密'*128;second='码'*128
+        self.assertEqual(self.change(new_password=first,confirm_password=first)[0],200)
+        self.login_remembered(password=first)
+        self.assertEqual(self.change(current_password=first,new_password=second,confirm_password=second)[0],200)
+        self.login_remembered(password=second)
+
 
 for name in vars(test_device_routes.DeviceHTTPTests):
     if name.startswith('test_'):setattr(PasswordHTTPTests,name,None)

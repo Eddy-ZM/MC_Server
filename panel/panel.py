@@ -751,7 +751,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(self.headers.get_all('Content-Length', [])) != 1:
                 raise ValueError()
             size = int(self.headers['Content-Length'])
-            if size < 2 or size > 2048:
+            limit = 8192 if self.path == '/api/account/password' else 2048
+            if size < 2 or size > limit:
                 raise ValueError()
             payload = json.loads(self.rfile.read(size))
             if not isinstance(payload, dict):
