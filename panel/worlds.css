@@ -1,0 +1,23 @@
+#world-dialog{box-sizing:border-box;width:min(820px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;border:1px solid #c6cec5;border-radius:14px;padding:26px;background:#fff;color:#20312a;overscroll-behavior:contain;box-shadow:0 16px 60px #0003}
+#world-dialog::backdrop{background:#0006}
+.world-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin:0 0 12px}
+.world-header h2{margin:0;font-size:22px;overflow-wrap:anywhere;line-height:1.4}
+#world-close{flex:0 0 auto;padding:8px 14px;font-size:14px}
+.world-help,#world-state,#world-empty{font-size:14px;line-height:1.6;color:#61705e;overflow-wrap:anywhere}
+#world-state{padding:10px 12px;background:#f3f5ee;border-radius:8px}
+.world-toolbar{display:flex;justify-content:flex-end;margin:12px 0}
+#world-refresh{font-size:14px;padding:8px 14px}
+#world-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.world-card{min-width:0;padding:18px;border:1px solid #d4dfd1;border-radius:10px;overflow-wrap:anywhere}
+.world-card.is-current{border-color:#3b7051;background:#f6f9f4}
+.world-card h3{margin:0 0 8px;font-size:17px;line-height:1.45}
+.world-meta{font-size:13px;color:#61705e;margin:0 0 16px}
+.world-player-label{font-size:14px;margin:0 0 7px;font-weight:600}
+.world-players{font-size:14px;padding-left:20px;margin:0 0 16px;max-height:160px;overflow:auto;line-height:1.7}
+.world-card button{width:100%;font-size:14px;padding:10px}
+#world-form{margin-top:24px;padding-top:20px;border-top:1px solid #d4dfd1}
+#world-form h3{font-size:18px;margin:0 0 14px}
+#world-form input,#world-form select{box-sizing:border-box;width:100%;max-width:100%;padding:10px;border:1px solid #aebdae;border-radius:8px;background:#fff;color:#20312a;font:inherit;margin:6px 0 14px}
+#world-form label{font-size:14px;margin:0}
+#world-create{font-size:16px}
+@media(max-width:600px){#world-dialog{width:calc(100vw - 20px);max-width:calc(100vw - 20px);max-height:calc(100dvh - 20px);padding:18px}#world-list{grid-template-columns:1fr}.world-header h2{font-size:19px}.world-header{gap:10px}.world-card{padding:15px}}

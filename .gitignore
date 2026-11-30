@@ -10,6 +10,8 @@ worker-config.json
 state.json
 shutdowns.json
 server-delete-pending.json
+.panel-world*
+panel-world-*/
 inventory-report.json
 curseforge-api-key.txt
 *.pem

@@ -28,6 +28,8 @@ from device_binding import DeviceBindings, DeviceBoundError, DeviceLimitError
 from tailscale_devices import TailscaleDevices, DeviceIdentityUnavailable
 from remembered_sessions import RememberedSessions
 from server_delete import ServerDeletion, recover_pending
+from world_store import WorldStore, WorldError
+from world_management import WorldManagement
 
 BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger('mc-start')
@@ -439,6 +441,11 @@ class Manager:
             current = self.status(server)
             if not current['can_start']:
                 return 409, {'error': current['label']}
+            try:
+                WorldStore(server).recover()
+            except (WorldError, OSError):
+                LOG.exception('World transaction recovery prevents launch id=%s',key)
+                return 503, {'error':'存档操作尚未安全完成，请联系主机管理员检查后再启动'}
             # Revalidate the trusted local file immediately before launch.
             script = Path(server['script']).resolve(strict=True)
             if script != Path(server['script']) or not script.is_file():
@@ -500,6 +507,7 @@ class Application:
         self.shutdowns = ShutdownScheduler(manager,manager.state_path.parent/'shutdowns.json')
         self._imports = None
         self.action_lock = threading.RLock()
+        self.worlds = WorldManagement(manager, self.shutdowns, self.action_lock)
         self.lock = threading.RLock()
         self.network = ipaddress.ip_network(config['subnet'])
         self.hosts = {f"{ip}:{config['port']}" for ip in config['bind_addresses']}
@@ -509,7 +517,9 @@ class Application:
                        '/notifications.js': ('text/javascript; charset=utf-8', (BASE / 'notifications.js').read_bytes()),
                        '/style.css': ('text/css; charset=utf-8', (BASE / 'style.css').read_bytes()),
                        '/imports.js': ('text/javascript; charset=utf-8', (BASE / 'imports.js').read_bytes()),
-                       '/imports.css': ('text/css; charset=utf-8', (BASE / 'imports.css').read_bytes())}
+                       '/imports.css': ('text/css; charset=utf-8', (BASE / 'imports.css').read_bytes()),
+                       '/worlds.js': ('text/javascript; charset=utf-8', (BASE / 'worlds.js').read_bytes()),
+                       '/worlds.css': ('text/css; charset=utf-8', (BASE / 'worlds.css').read_bytes())}
 
     @property
     def imports(self):
@@ -699,6 +709,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if download_match.group(1) not in self.app.manager.servers:
                 return self.respond(404, {'error': '客户端整合包不存在'})
             return self.app.downloads.serve(self, download_match.group(1), head_only=self.command == 'HEAD')
+        world_match = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds', self.path)
+        if world_match:
+            session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
+            if not session:
+                return self.respond(401, {'error':'请先登录'})
+            try:
+                code, payload = self.app.worlds.list(world_match.group(1))
+            except WorldError:
+                return self.respond(422, {'error':'存档信息无法安全读取，请联系主机管理员检查'})
+            except Exception:
+                LOG.exception('World list unavailable')
+                return self.respond(503, {'error':'存档暂时无法读取，请稍后重试'})
+            return self.respond(code, payload)
         log_match = re.fullmatch(r'/api/logs/([a-z0-9-]{1,40})', self.path)
         if self.path == '/api/status' or log_match:
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
@@ -794,6 +817,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(401, {'error': '请先登录'})
         if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), session['csrf']):
             return self.respond(403, {'error': '请求校验失败，请重新登录'})
+        world_change = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds/(create|switch)', self.path)
+        if world_change:
+            key, action = world_change.groups()
+            valid = (action == 'create' and set(payload) in ({'name'},{'name','template_id'}) and
+                     isinstance(payload.get('name'),str) and len(payload['name']) <= 80 and
+                     (payload.get('template_id') is None or isinstance(payload['template_id'],str) and
+                      re.fullmatch('[a-z0-9-]{1,80}',payload['template_id'])))
+            valid = valid or (action == 'switch' and set(payload) == {'world_id'} and
+                             isinstance(payload.get('world_id'),str) and
+                             re.fullmatch('[1-9][0-9]{0,8}',payload['world_id']))
+            if not valid:
+                return self.respond(400, {'error':'存档请求格式不正确'})
+            try:
+                code, result = self.app.worlds.change(key,action,payload)
+            except WorldError as error:
+                # Store errors contain reviewed user-facing messages only.
+                return self.respond(422, {'error':str(error)})
+            except Exception:
+                LOG.exception('World change did not complete id=%s',key)
+                return self.respond(503, {'error':'存档操作未完成，请重新检查列表；原存档已保留'})
+            return self.respond(code,result)
         if self.path == '/api/account/password':
             if not self.app.users or set(payload)!={'current_password','new_password','confirm_password'} or any(not isinstance(payload[key],str) or len(payload[key])>128 for key in payload):
                 return self.respond(400, {'error':'请填写当前密码及两次新密码'})
@@ -973,6 +1017,7 @@ def main():
     from fleet_policy import enforce_fleet_whitelists
     enforce_fleet_whitelists(manager, BASE/'backups')
     app = Application(config, manager)
+    app.worlds.recover_all()
     scheduler_stop=threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

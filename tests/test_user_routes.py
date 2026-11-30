@@ -46,6 +46,38 @@ class UserHTTPTests(test_panel.Fixture):
         code,data,_=self.request('GET','/api/status');self.assertEqual(code,200)
         self.assertEqual(data['user']['username'],'PlayerOne');self.assertEqual(data['user']['role'],'user')
 
+    def test_world_routes_require_session_and_csrf_for_changes(self):
+        self.assertEqual(self.request('GET','/api/servers/first/worlds')[0],401)
+        self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':''})[0],401)
+        self.login_user('PlayerOne')
+        with (mock.patch.object(self.app.worlds,'list',return_value=(200,{'worlds':[],'can_manage':False})) as listing,
+              mock.patch.object(self.app.worlds,'change',return_value=(201,{'message':'done'})) as change):
+            self.assertEqual(self.request('GET','/api/servers/first/worlds')[0],200)
+            listing.assert_called_once_with('first')
+            self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':''},{'X-CSRF-Token':'bad'})[0],403)
+            self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':''},{'Origin':'https://other.invalid'})[0],403)
+            change.assert_not_called()
+            self.assertEqual(self.request('POST','/api/servers/first/worlds/create',{'name':'','template_id':None})[0],201)
+            change.assert_called_once_with('first','create',{'name':'','template_id':None})
+
+    def test_world_post_schemas_reject_paths_and_extra_fields(self):
+        self.login_user()
+        with mock.patch.object(self.app.worlds,'change',return_value=(200,{'message':'done'})) as change:
+            for action,payload in [('create',{}),('create',{'name':[]}),('create',{'name':'a'*81}),
+                    ('create',{'name':'ok','path':'../world'}),('create',{'name':'','template_id':'../world'}),
+                    ('switch',{'world_id':1}),('switch',{'world_id':'../world'}),
+                    ('switch',{'world_id':'0'}),('switch',{'world_id':'1','command':'stop'})]:
+                self.assertEqual(self.request('POST','/api/servers/first/worlds/'+action,payload)[0],400)
+            change.assert_not_called()
+            self.assertEqual(self.request('POST','/api/servers/first/worlds/switch',{'world_id':'1'})[0],200)
+            change.assert_called_once_with('first','switch',{'world_id':'1'})
+
+    def test_world_endpoint_errors_never_expose_private_paths(self):
+        self.login_user('PlayerOne')
+        with mock.patch.object(panel,'LOG'),mock.patch.object(self.app.worlds,'list',side_effect=OSError('private-path-secret')):
+            code,data,_=self.request('GET','/api/servers/first/worlds')
+        self.assertEqual(code,503);self.assertNotIn('private-path-secret',json.dumps(data))
+
     def test_server_deletion_requires_login_current_admin_and_csrf(self):
         with mock.patch.object(self.app,'delete_server') as delete:
             self.assertEqual(self.request('POST','/api/servers/delete',{'id':'first'})[0],401)

@@ -833,6 +833,21 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.servers=env.servers.filter(server=>server.id!=='first');await env.context.refreshStatus();
     assert.equal(env.get('selectedLog'),null);assert.equal(env.$('log-viewer').hidden,true);assert.equal(env.$('log-text').textContent,'');
   });
+  await test('world manager is available to ordinary users and serializes with start shutdown and administrator deletion',async()=>{
+    const env=await adminEnvironment();let busy=false;const opens=[],states=[];
+    env.context.window.WorldPanel={isBusy:()=>busy,updateControls(){},setAuthenticated(active,id){states.push({active,id});},setServers(){},setStatusUnavailable(){},open(id){opens.push(id);}};
+    env.context.updateButtons();const entry=env.get("cards.get('first')");entry.worlds.onclick();assert.deepEqual(opens,['first']);
+    busy=true;env.context.updateButtons();assert.equal(entry.start.disabled,true);assert.equal(entry.stop.disabled,true);assert.equal(entry.remove.disabled,true);assert.equal(entry.worlds.disabled,true);
+    const before=env.calls.length;await env.context.startServer('first');await env.context.shutdownServer('first');await env.context.deleteServer('first');entry.worlds.onclick();assert.equal(env.calls.length,before);assert.deepEqual(opens,['first']);
+    busy=false;env.context.loggedIn(true,{id:'ordinary',username:'Player',role:'user'});env.context.updateButtons();assert.equal(entry.worlds.disabled,false);entry.worlds.onclick();assert.equal(opens.length,2);
+    env.context.loggedIn(false);entry.worlds.onclick();assert.equal(opens.length,2);assert.equal(states.at(-1).active,false);
+  });
+  await test('a failed status poll marks world actions unknown until a successful refresh',async()=>{
+    const env=makeEnvironment();await settle();let unknown=0,updates=0;
+    env.context.window.WorldPanel={isBusy:()=>false,updateControls(){},setAuthenticated(){},setServers(){updates++;},setStatusUnavailable(){unknown++;}};
+    env.routes.set('/api/status',()=>response({error:'fixture connection error'},503));await env.context.refreshStatus();assert.equal(unknown,1);assert.equal(updates,0);
+    env.routes.delete('/api/status');await env.context.refreshStatus();assert.equal(updates,1);
+  });
   await test('visible tab refreshes status and UI includes readonly log and author footer', async () => {
     const env = makeEnvironment(); await settle(); const before = env.calls.filter(call => call.url === '/api/status').length;
     env.events.get('visibilitychange')(); await settle();
