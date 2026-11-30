@@ -228,7 +228,9 @@ class GatewayIsolationTests(unittest.TestCase):
     def test_broker_admits_only_live_exact_registered_gateway_and_never_outbound(self):
         # Source functions are loaded without their service loop. The only
         # native action is deriving an SID; no profile/firewall/JVM is created.
-        broker=Path(__file__).resolve().parent.parent/'import-network-broker.ps1'
+        work=Path(__file__).resolve().parent.parent
+        candidates=(work/'import-network-broker.ps1',work/'scripts'/'import-network-broker.ps1')
+        broker=next((path for path in candidates if path.is_file()),candidates[0])
         source=broker.read_text('utf-8');source=source[:source.rindex('\ntry {')]
         quote=lambda value:"'"+str(value).replace("'","''")+"'"
         source=source.replace("$panelConfig='D:\\MinecraftStartPanel\\config.json'",'$panelConfig='+quote(self.panel/'config.json'))

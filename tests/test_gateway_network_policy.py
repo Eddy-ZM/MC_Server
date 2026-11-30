@@ -69,8 +69,10 @@ class GatewayNetworkPolicyTests(unittest.TestCase):
             java=self.runtime_root/('java'+str(number))/'bin'/'java.exe';java.parent.mkdir(parents=True);java.write_bytes(b'ordinary-nonexecutable-test-fixture')
             self.runtimes['java'+str(number)]=str(java)
         work=Path(__file__).resolve().parent.parent
-        self.policy=work/'gateway-network-policy.ps1'
-        if not self.policy.is_file():self.policy=Path(__file__).resolve().parent/'scripts'/'gateway-network-policy.ps1'
+        # Source workspace keeps scripts beside panel-src; the public package
+        # keeps tests/ and scripts/ beside panel/. Neither depends on cwd.
+        candidates=(work/'gateway-network-policy.ps1',work/'scripts'/'gateway-network-policy.ps1',Path(__file__).resolve().parent/'scripts'/'gateway-network-policy.ps1')
+        self.policy=next((path for path in candidates if path.is_file()),candidates[0])
         self.assertTrue(self.policy.is_file())
 
     @staticmethod
