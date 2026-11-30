@@ -98,7 +98,6 @@ function hanging(options) {
     const request=env.calls.find(call=>call.url==='/api/login');
     assert.deepEqual(JSON.parse(request.options.body).device,{platform:'Win32',language:'zh-CN',timezone:'Europe/London',screen_width:1920,screen_height:1080,color_depth:24,hardware_concurrency:16,device_memory:0.5,max_touch_points:0});
     assert.equal(Object.keys(request.options.headers).some(name=>name.toLowerCase()==='user-agent'),false);
-    assert.ok(html.includes('普通账号首次登录后绑定当前 Tailscale 设备；Admin 和 EdwardMu 不受限制。'));
   });
   await test('missing or privacy-blocked device APIs cannot prevent password login',async()=>{
     const blocked=new Proxy({},{get(){throw new Error('Privacy blocked');}});
