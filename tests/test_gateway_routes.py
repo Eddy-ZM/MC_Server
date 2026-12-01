@@ -71,6 +71,7 @@ class GatewayHTTPTests(test_panel.Fixture):
         with mock.patch.object(self.app.gateways,'snapshot',side_effect=GatewayError('private missing path')):
             code,data,_=self.request('GET',path)
         self.assertEqual(code,404);self.assertNotIn('private missing path',json.dumps(data))
+        self.app.read_snapshots.invalidate()
         with mock.patch.object(self.app.gateways,'snapshot',side_effect=OSError('private disk path')),mock.patch.object(panel,'LOG'):
             code,data,_=self.request('GET',path)
         self.assertEqual(code,503);self.assertNotIn('private disk path',json.dumps(data))

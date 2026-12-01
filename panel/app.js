@@ -6,7 +6,7 @@ let shutdownBusy = false;
 let serverDeleteBusy = false, deletingServerId = null;
 function worldBusy() { return Boolean(window.WorldPanel && window.WorldPanel.isBusy()); }
 function gatewayBusy() { return Boolean(window.GatewayPanel && window.GatewayPanel.isBusy()); }
-let loginBusy = false, statusTask = null;
+let loginBusy = false, statusTask = null, statusTaskVersion = null;
 let sessionRestoreVersion = 0;
 let passwordBusy = false, passwordDialogVersion = 0;
 let currentUser = null, selectedUser = null, usersVersion = 0, userActionBusy = false;
@@ -55,6 +55,14 @@ function showShutdownToast(name, key) {
   window.PanelNotice.show(name + '：服务器已保存并关闭', {key, kind:'success'});
 }
 const $ = id => document.getElementById(id);
+function setElement(element, property, value) {
+  if (element[property] !== value) element[property] = value;
+}
+function setAttributeValue(element, name, value) {
+  const previous = element.getAttribute(name);
+  if (value === null) { if (previous !== null) element.removeAttribute(name); }
+  else if (previous !== String(value)) element.setAttribute(name, String(value));
+}
 function showSafetyPolicy(key) {
   window.PanelNotice.show('服务器正在使用，请等待玩家全部退出后关闭。', {title:'服务器安全策略中心', kind:'error', key});
 }
@@ -159,10 +167,10 @@ async function request(path, body, timeoutMs = 10000) {
     const response = await fetch(path, options);
     const data = await response.json();
     observeAdminMaintenance(path, data, requestVersion);
-    if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; error.code = data.code; handleMaintenance(error); throw error; }
+    if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; error.code = data.code; if (requestVersion === authVersion) handleMaintenance(error); throw error; }
     return data;
   } catch (error) {
-    if (controller.signal.aborted) { const failure = new Error('连接超时，请检查 Tailscale 连接。'); failure.timeout = true; throw failure; }
+    if (controller.signal.aborted) { const failure = new Error('请求处理超时，网站或网络可能繁忙，请稍后重试。'); failure.timeout = true; throw failure; }
     throw error;
   } finally { clearTimeout(timeout); }
 }
@@ -178,12 +186,12 @@ function loggedIn(active, user, canImport) {
   if (active && user) currentUser = user;
   if (!active) currentUser = null;
   authenticated = active;
-  $('login').hidden = active; $('servers').hidden = !active; $('logout').hidden = !active;
-  $('current-user').hidden = !active;
-  $('change-password').hidden = !active;
-  $('current-user').textContent = active && currentUser ? currentUser.username + (currentUser.role === 'admin' ? ' · 管理员' : '') : '';
+  setElement($('login'), 'hidden', active); setElement($('servers'), 'hidden', !active); setElement($('logout'), 'hidden', !active);
+  setElement($('current-user'), 'hidden', !active);
+  setElement($('change-password'), 'hidden', !active);
+  setElement($('current-user'), 'textContent', active && currentUser ? currentUser.username + (currentUser.role === 'admin' ? ' · 管理员' : '') : '');
   const admin = Boolean(active && currentUser && currentUser.role === 'admin');
-  $('user-admin').hidden = !admin;
+  setElement($('user-admin'), 'hidden', !admin);
   if (previousAdmin && !admin) {
     clearDeviceViews();
     usersVersion++; $('admin-users').replaceChildren();
@@ -479,15 +487,15 @@ function updateButtons() {
   for (const entry of cards.values()) {
     const plan = entry.server.shutdown;
     const pending = plan && ['scheduled', 'stopping'].includes(plan.status);
-    entry.start.disabled = launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || pending || !entry.server.can_start;
-    entry.stop.hidden = !(entry.server.state === 'running' || entry.server.can_stop || pending);
-    entry.stop.textContent = plan && plan.status === 'scheduled' ? '取消关服' : plan && plan.status === 'stopping' ? '正在关服…' : '关服';
-    entry.stop.disabled = launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || (plan && plan.status === 'stopping') || !(plan && plan.status === 'scheduled') && !entry.server.can_stop;
-    entry.remove.hidden = !admin;
-    entry.remove.textContent = serverDeleteBusy && deletingServerId === entry.server.id ? '正在备份…' : '删除服务器';
-    entry.remove.disabled = !admin || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || !canDeleteServer(entry.server);
-    entry.worlds.disabled = !window.WorldPanel || !authenticated || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld;
-    entry.gateway.disabled = !window.GatewayPanel || !authenticated || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld;
+    setElement(entry.start, 'disabled', Boolean(launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || pending || !entry.server.can_start));
+    setElement(entry.stop, 'hidden', !(entry.server.state === 'running' || entry.server.can_stop || pending));
+    setElement(entry.stop, 'textContent', plan && plan.status === 'scheduled' ? '取消关服' : plan && plan.status === 'stopping' ? '正在关服…' : '关服');
+    setElement(entry.stop, 'disabled', Boolean(launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || (plan && plan.status === 'stopping') || !(plan && plan.status === 'scheduled') && !entry.server.can_stop));
+    setElement(entry.remove, 'hidden', !admin);
+    setElement(entry.remove, 'textContent', serverDeleteBusy && deletingServerId === entry.server.id ? '正在备份…' : '删除服务器');
+    setElement(entry.remove, 'disabled', !admin || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld || !canDeleteServer(entry.server));
+    setElement(entry.worlds, 'disabled', !window.WorldPanel || !authenticated || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld);
+    setElement(entry.gateway, 'disabled', !window.GatewayPanel || !authenticated || launchBusy || shutdownBusy || serverDeleteBusy || changingWorld);
   }
   if (window.WorldPanel) window.WorldPanel.updateControls();
   if (window.GatewayPanel) window.GatewayPanel.updateControls();
@@ -501,15 +509,15 @@ function refreshShutdownCountdown() {
     if (plan && plan.status === 'scheduled') {
       const seconds = Math.max(0, Math.ceil(plan.deadline - Date.now() / 1000));
       const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
-      entry.shutdownInfo.textContent = seconds ? minutes + ':' + String(seconds % 60).padStart(2, '0') + ' 后保存并关服' : '倒计时结束，正在保存并关服';
+      setElement(entry.shutdownInfo, 'textContent', seconds ? minutes + ':' + String(seconds % 60).padStart(2, '0') + ' 后保存并关服' : '倒计时结束，正在保存并关服');
     } else {
-      entry.shutdownInfo.textContent = plan && plan.status === 'stopping' ? '正在保存并关服…' : '';
+      setElement(entry.shutdownInfo, 'textContent', plan && plan.status === 'stopping' ? '正在保存并关服…' : '');
     }
-    entry.shutdownInfo.hidden = !plan || !['scheduled','stopping'].includes(plan.status);
+    setElement(entry.shutdownInfo, 'hidden', !plan || !['scheduled','stopping'].includes(plan.status));
   }
 }
 
-function renderServers(servers) {
+function renderServers(servers, refreshing = false) {
   const present = new Set();
   for (const server of servers) {
     present.add(server.id);
@@ -544,22 +552,24 @@ function renderServers(servers) {
       actions.append(start, logs, stop, downloadsRow, remove, worldsRow); card.append(title, status, port, shutdownInfo, actions, selectorHint); $('cards').append(card);
     }
     entry.server = server;
-    observeGatewayFailure(server);
-    const plan = server.shutdown, planKey = plan ? server.id + ':' + plan.deadline : '';
-    if (plan && ['scheduled','stopping'].includes(plan.status)) observedShutdowns.add(planKey);
-    const terminalKey = planKey + ':' + (plan && plan.status);
-    if (plan && ['completed','cancelled','failed'].includes(plan.status) && observedShutdowns.has(planKey) && !shownShutdownCompletions.has(terminalKey)) {
-      shownShutdownCompletions.add(terminalKey);
-      if (plan.status === 'completed') showShutdownToast(server.name, terminalKey);
-      else if (plan.code === 'players_online') showSafetyPolicy(terminalKey);
-      else message(server.name + '：' + (plan.message || (plan.status === 'cancelled' ? '关服计划已取消。' : '关服失败，请查看服务器状态。')), 0, {key:terminalKey,kind:'error'});
+    if (!refreshing) {
+      observeGatewayFailure(server);
+      const plan = server.shutdown, planKey = plan ? server.id + ':' + plan.deadline : '';
+      if (plan && ['scheduled','stopping'].includes(plan.status)) observedShutdowns.add(planKey);
+      const terminalKey = planKey + ':' + (plan && plan.status);
+      if (plan && ['completed','cancelled','failed'].includes(plan.status) && observedShutdowns.has(planKey) && !shownShutdownCompletions.has(terminalKey)) {
+        shownShutdownCompletions.add(terminalKey);
+        if (plan.status === 'completed') showShutdownToast(server.name, terminalKey);
+        else if (plan.code === 'players_online') showSafetyPolicy(terminalKey);
+        else message(server.name + '：' + (plan.message || (plan.status === 'cancelled' ? '关服计划已取消。' : '关服失败，请查看服务器状态。')), 0, {key:terminalKey,kind:'error'});
+      }
     }
-    entry.title.textContent = server.name; entry.status.textContent = server.label;
-    entry.status.className = 'state ' + server.state; entry.port.textContent = '游戏端口 ' + server.port + ' · RCON ' + (server.rcon_port || server.port + 20);
-    entry.start.textContent = server.can_start ? '启动服务器' : server.label;
+    setElement(entry.title, 'textContent', server.name); setElement(entry.status, 'textContent', server.label);
+    setElement(entry.status, 'className', 'state ' + server.state); setElement(entry.port, 'textContent', '游戏端口 ' + server.port + ' · RCON ' + (server.rcon_port || server.port + 20));
+    setElement(entry.start, 'textContent', server.can_start ? '启动服务器' : server.label);
     const clientAvailable = renderDownload(entry, server.client, server.id);
     renderClientSelector(entry);
-    entry.download.hidden = !clientAvailable && !entry.selector.hidden;
+    setElement(entry.download, 'hidden', !clientAvailable && !entry.selector.hidden);
   }
   for (const [id, entry] of cards) {
     if (!present.has(id)) { clearServerLogs(id); entry.card.remove(); cards.delete(id); observedGatewayFailures.delete(id); pendingGatewayLaunches.delete(id); }
@@ -575,13 +585,13 @@ function renderClientSelector(entry) {
     metadata && metadata.available === true && metadata.download_url === url &&
     typeof metadata.filename === 'string' && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,160}[.]jar$/.test(metadata.filename) &&
     Number.isFinite(metadata.size) && metadata.size > 0 && metadata.size <= 8 * 1024 * 1024);
-  entry.selector.hidden = entry.selectorHint.hidden = !available;
+  setElement(entry.selector, 'hidden', !available); setElement(entry.selectorHint, 'hidden', !available);
   if (available) {
-    entry.selector.href = url; entry.selector.download = metadata.filename;
-    entry.selector.textContent = '下载选档组件';
-    entry.selector.title = '客户端组件 ' + String(metadata.version || '').slice(0,40) + ' · ' + sizeLabel(metadata.size);
+    setAttributeValue(entry.selector, 'href', url); setAttributeValue(entry.selector, 'download', metadata.filename);
+    setElement(entry.selector, 'textContent', '下载选档组件');
+    setElement(entry.selector, 'title', '客户端组件 ' + String(metadata.version || '').slice(0,40) + ' · ' + sizeLabel(metadata.size));
   } else {
-    entry.selector.removeAttribute('href'); entry.selector.removeAttribute('download'); entry.selector.title = ''; entry.selector.textContent = '';
+    setAttributeValue(entry.selector, 'href', null); setAttributeValue(entry.selector, 'download', null); setElement(entry.selector, 'title', ''); setElement(entry.selector, 'textContent', '');
   }
 }
 
@@ -590,36 +600,55 @@ function renderDownload(entry, metadata, id) {
   const prefix = '/api/downloads/';
   if (/^[a-z0-9-]{1,40}$/.test(id || '') && metadata && metadata.download_url === prefix + id &&
       Number.isFinite(metadata.size) && metadata.size > 0) {
-    element.href = metadata.download_url; element.download = '';
-    entry.downloadLabel.textContent = '下载客户端';
-    entry.downloadMeta.textContent = 'CurseForge · ' + sizeLabel(metadata.size); entry.downloadMeta.hidden = false;
-    element.setAttribute('aria-label', '下载客户端 · ' + entry.downloadMeta.textContent);
-    element.title = String(metadata.name || '') + (metadata.version ? ' ' + String(metadata.version) : '');
-    element.removeAttribute('aria-disabled');
+    setAttributeValue(element, 'href', metadata.download_url); setAttributeValue(element, 'download', '');
+    setElement(entry.downloadLabel, 'textContent', '下载客户端');
+    setElement(entry.downloadMeta, 'textContent', 'CurseForge · ' + sizeLabel(metadata.size)); setElement(entry.downloadMeta, 'hidden', false);
+    setAttributeValue(element, 'aria-label', '下载客户端 · ' + entry.downloadMeta.textContent);
+    setElement(element, 'title', String(metadata.name || '') + (metadata.version ? ' ' + String(metadata.version) : ''));
+    setAttributeValue(element, 'aria-disabled', null);
     return true;
   } else {
-    element.removeAttribute('href'); element.removeAttribute('download');
-    element.setAttribute('aria-disabled', 'true');
-    entry.downloadLabel.textContent = '客户端暂不可用'; entry.downloadMeta.textContent = ''; entry.downloadMeta.hidden = true;
-    element.setAttribute('aria-label', '客户端暂不可用'); element.title = '';
+    setAttributeValue(element, 'href', null); setAttributeValue(element, 'download', null);
+    setAttributeValue(element, 'aria-disabled', 'true');
+    setElement(entry.downloadLabel, 'textContent', '客户端暂不可用'); setElement(entry.downloadMeta, 'textContent', ''); setElement(entry.downloadMeta, 'hidden', true);
+    setAttributeValue(element, 'aria-label', '客户端暂不可用'); setElement(element, 'title', '');
     return false;
   }
 }
 
 async function refreshStatus(force = false) {
   if (!authenticated) return false;
-  if (statusBusy) { if (force) statusQueued = true; return statusTask; }
+  if (statusBusy) {
+    if (statusTaskVersion !== authVersion) {
+      const requestedVersion = authVersion;
+      return statusTask.then(() => requestedVersion === authVersion && authenticated ? refreshStatus(force) : false);
+    }
+    if (force) statusQueued = true;
+    return statusTask;
+  }
   statusBusy = true;
   if (force) $('refresh-status').disabled = true;
   const version = authVersion;
+  statusTaskVersion = version;
   statusTask = (async () => {
   try {
-    const data = await request('/api/status');
-    if (version !== authVersion) return false;
-    csrf = data.csrf; loggedIn(true, data.user, data.can_import); renderServers(data.servers);
-    $('status-updated').textContent = '状态更新于 ' + timeLabel();
-    window.PanelNotice.forget('status-error');
-    return true;
+    for (;;) {
+      const data = await request('/api/status');
+      if (version !== authVersion || !authenticated) return false;
+      if (data.pending === true) {
+        if (typeof data.csrf === 'string' && data.csrf) csrf = data.csrf;
+        if (data.user) loggedIn(true, data.user, data.can_import);
+        await new Promise(resolve => {
+          const retry = setTimeout(() => { clearTimeout(retry); resolve(); }, 1000);
+        });
+        if (version !== authVersion || !authenticated) return false;
+        continue;
+      }
+      csrf = data.csrf; loggedIn(true, data.user, data.can_import); renderServers(data.servers, data.refreshing === true);
+      setElement($('status-updated'), 'textContent', data.refreshing === true ? '正在刷新，显示最近一次状态' : '状态更新于 ' + timeLabel());
+      window.PanelNotice.forget('status-error');
+      return true;
+    }
   } catch (error) {
     if (version !== authVersion) return false;
     if (error.status === 401) { loggedIn(false); message('登录已过期，请重新登录。'); }
@@ -633,7 +662,7 @@ async function refreshStatus(force = false) {
   } finally {
     statusBusy = false;
     if (force) $('refresh-status').disabled = false;
-    if (statusQueued) { statusQueued = false; void refreshStatus(); }
+    if (statusQueued) { statusQueued = false; if (version === authVersion && authenticated) void refreshStatus(true); }
   }
   })();
   return statusTask;

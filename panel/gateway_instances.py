@@ -560,10 +560,11 @@ def validate_prepared_group(manifest, *, verify_files=True):
         if not isinstance(args,list) or not args or any(not isinstance(arg,str) or '\x00' in arg or '\n' in arg or '\r' in arg for arg in args):
             raise InstanceError('入口 Java 启动计划无效')
         if verify_files:
+            from gateway_runtime_integrity import runtime_file_matches
             checks=instance.get('launch_integrity')
             if not isinstance(checks,dict) or not checks:raise InstanceError('入口缺少受信运行文件校验')
             for name,checksum in checks.items():
-                if not isinstance(checksum,str) or not re.fullmatch('[a-f0-9]{64}',checksum) or _digest(cwd/_relative(name))!=checksum:
+                if not runtime_file_matches(manifest,instance,name,checksum):
                     raise InstanceError('入口运行文件或身份转发组件已改变，不能启动')
     return manifest
 

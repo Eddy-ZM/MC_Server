@@ -290,6 +290,15 @@ test('loading messages render literal text and module creates no fetch or pollin
     assert.equal(env.calls.filter(call=>call.url==='/api/status').length,1);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
     pending.resolve(response({csrf:'remembered-csrf',servers:[],user}));await settle();released(env);
   });
+  await integration('pending status keeps initial loading until a valid snapshot without retry banners or another login',async()=>{
+    const user={id:'remembered',username:'Remembered',role:'user'};let reads=0;
+    const env=environment(true,{sessionReply:()=>Promise.resolve(response({csrf:'remembered',user}))});
+    env.routes.set('/api/status',()=>Promise.resolve(++reads<=2?response({pending:true,retry_after:1,csrf:'remembered',user},202):response({csrf:'ready',user,servers:[]})));
+    await settle();visible(env);assert.equal(reads,1);assert.equal(env.$('notice-banner').hidden,true);
+    env.advance(1000);await settle();visible(env);assert.equal(reads,2);assert.equal(env.$('notice-banner').hidden,true);
+    env.advance(1000);await settle();released(env);assert.equal(reads,3);assert.equal(env.$('notice-banner').hidden,true);
+    assert.equal(env.calls.filter(call=>call.url==='/api/session').length,1);assert.equal(env.calls.filter(call=>call.url==='/api/login').length,0);
+  });
   await integration('session restore failure offers manual retry and returns to usable password login',async()=>{
     const env=environment(true,{sessionReply:()=>Promise.resolve(response({error:'fixture restore failed'},503))});await settle();failed(env);
     assert.equal(env.$('user-list').children.length,1);assert.equal(env.calls.filter(call=>call.options.method==='POST').length,0);

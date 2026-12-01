@@ -521,6 +521,8 @@ class Manager:
 class Application:
     def __init__(self, config, manager):
         self.config, self.manager = config, manager
+        from read_snapshots import BoundedReadSnapshots
+        self.read_snapshots = BoundedReadSnapshots()
         self.sessions = {}
         self.maintenance=MaintenanceStore(manager.state_path.parent/'maintenance.json')
         self.import_policy=ImportPolicyStore(manager.state_path.parent/'import-policy.json')
@@ -565,6 +567,48 @@ class Application:
                 from pack_imports import ImportService
                 self._imports = ImportService(self.config, self.manager, config_path=BASE/'config.json')
             return self._imports
+
+    def collect_server_status(self):
+        """Collect UI data under the existing safety locks, on a worker only."""
+        clients = {item['id']: item for item in self.downloads.public_list()}
+        servers = []
+        for server in self.manager.snapshot():
+            enabled = self.gateways.enabled(server['id'])
+            plan = (self.gateways.shutdown_snapshot(server['id']) if enabled
+                    else self.shutdowns.snapshot(server['id']))
+            server = dict(server, client=clients.get(server['id']), shutdown=plan,
+                          gateway_enabled=enabled,
+                          client_selector=self.public_client_selector(server['id']))
+            if plan and plan['status'] in {'scheduled', 'stopping'}:
+                server['can_start'] = False
+                server['can_stop'] = False
+            servers.append(server)
+        return 200, {'servers': servers}
+
+    def poll_snapshot(self, key, producer):
+        """Bound HTTP waiting without caching authorization or mutation guards."""
+        result = self.read_snapshots.get(key, producer, wait_timeout=0.25, max_age=2)
+        if result['value'] is None:
+            if result['failed']:
+                return 503, {'code': 'snapshot_unavailable', 'error': '状态暂时无法读取，请稍后重试。'}
+            return 202, {'pending': True, 'retry_after': 1}
+        code, payload = result['value']
+        if code != 200:
+            return code, payload
+        payload = dict(payload)
+        refreshing = bool(result['refreshing'] or result['failed'])
+        age = result['age_seconds'] or 0
+        if refreshing and age >= 5:
+            def readonly(value):
+                if isinstance(value, dict):
+                    return {name: False if name.startswith('can_') else readonly(item)
+                            for name, item in value.items()}
+                if isinstance(value, list):
+                    return [readonly(item) for item in value]
+                return value
+            payload = readonly(payload)
+        payload.update(refreshing=refreshing, snapshot_age_seconds=round(age, 3))
+        return code, payload
 
     def client_selector(self, key):
         """Return only the verified client component for an enabled known server."""
@@ -714,6 +758,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return
 
     def respond(self, code, payload, content_type='application/json; charset=utf-8', cookie=None, *, headers=None, csp=None):
+        if self.command == 'POST' and 200 <= code < 300 and not self.path.startswith('/api/gateway-control/'):
+            snapshots = getattr(self.app, 'read_snapshots', None)
+            if snapshots is not None:
+                snapshots.invalidate()
         data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', content_type)
@@ -847,13 +895,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if gateway_match:
             session=self.app.get_session(self.headers.get('Cookie'),self.client_address[0])
             if not session:return self.respond(401,{'error':'请先登录'})
-            try:
-                payload=self.app.gateways.snapshot(gateway_match.group(1),is_admin=session.get('user',{}).get('role')=='admin')
-            except GatewayError:return self.respond(404,{'error':'入口记录不存在或暂不可用'})
-            except Exception:
-                LOG.exception('Gateway snapshot unavailable')
-                return self.respond(503,{'error':'存档入口状态暂不可用，请稍后重试'})
-            return self.respond(200,payload)
+            key=gateway_match.group(1)
+            if key not in self.app.manager.servers:return self.respond(404,{'error':'入口记录不存在或暂不可用'})
+            admin=session.get('user',{}).get('role')=='admin'
+            def collect_gateway():
+                try:return 200,self.app.gateways.snapshot(key,is_admin=admin)
+                except GatewayError:return 404,{'error':'入口记录不存在或暂不可用'}
+                except Exception:
+                    LOG.exception('Gateway snapshot unavailable')
+                    return 503,{'error':'存档入口状态暂不可用，请稍后重试'}
+            code,payload=self.app.poll_snapshot(('gateway',key,admin),collect_gateway)
+            return self.respond(code,payload)
         world_match = re.fullmatch(r'/api/servers/([a-z0-9-]{1,40})/worlds', self.path)
         if world_match:
             session = self.app.get_session(self.headers.get('Cookie'), self.client_address[0])
@@ -876,18 +928,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if log_match:
                 code, payload = self.app.manager.read_logs(log_match.group(1))
                 return self.respond(code, payload)
-            clients = {item['id']: item for item in self.app.downloads.public_list()}
-            servers=[]
-            for server in self.app.manager.snapshot():
-                plan=(self.app.gateways.shutdown_snapshot(server['id']) if self.app.gateways.enabled(server['id']) else self.app.shutdowns.snapshot(server['id']))
-                server=dict(server,client=clients.get(server['id']),shutdown=plan,
-                            gateway_enabled=self.app.gateways.enabled(server['id']),
-                            client_selector=self.app.public_client_selector(server['id']))
-                if plan and plan['status'] in {'scheduled','stopping'}:
-                    server['can_start']=False
-                    server['can_stop']=False
-                servers.append(server)
-            return self.respond(200, {'csrf': session['csrf'], 'servers': servers, 'user': session.get('user'),'can_import':self.app.can_import(session),'maintenance_enabled':self.app.maintenance.snapshot()['enabled']})
+            code,payload=self.app.poll_snapshot(('status',),self.app.collect_server_status)
+            if code in {200,202}:
+                payload=dict(payload,csrf=session['csrf'],user=session.get('user'),
+                             can_import=self.app.can_import(session),
+                             maintenance_enabled=self.app.maintenance.snapshot()['enabled'])
+            return self.respond(code,payload)
         self.respond(404, {'error': '页面不存在'})
 
     def do_HEAD(self):

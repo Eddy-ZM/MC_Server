@@ -39,6 +39,16 @@ function environment(){
  return env;
 }
 module.exports={environment,settle,deferred};
+function watchGatewayWrites(env){
+ const writes=[];
+ for(const id of ['gateway-status','gateway-reason','gateway-address','gateway-address-section','gateway-loading','gateway-refresh','gateway-progress-section','gateway-progress-label','gateway-validation','gateway-worlds-empty','gateway-plan','gateway-warnings','gateway-world-list','gateway-admin-actions','gateway-check','gateway-prepare','gateway-enable','gateway-disable','gateway-remove']){
+  const element=env.$(id);
+  for(const key of ['textContent','hidden','disabled']){let value=element[key];Object.defineProperty(element,key,{configurable:true,get(){return value;},set(next){writes.push({id,key});value=next;}});}
+  element.dataset=new Proxy(element.dataset,{set(target,key,value){writes.push({id,key:'data-'+key});target[key]=value;return true;}});
+  const original=element.replaceChildren;element.replaceChildren=function(...items){writes.push({id,key:'replaceChildren'});return original.apply(this,items);};
+ }
+ return writes;
+}
 if(require.main===module)(async()=>{
  let passed=0;const test=async(name,run)=>{await run();passed++;console.log('PASS: '+name);};
  await test('anonymous callers never open fetch poll or submit gateway actions',async()=>{const e=environment();e.panel.setServers(e.servers);await e.open();await e.click('prepare');await e.advance(9000);assert.equal(e.calls.length,0);assert.equal(e.$('gateway-dialog').open,false);});
@@ -256,5 +266,34 @@ if(require.main===module)(async()=>{
   const timeout=environment();await timeout.login();timeout.route=(url,body)=>{if(body){const error=new Error('timeout');error.timeout=true;throw error;}return structuredClone(timeout.data);};await timeout.click('prepare');assert.match(timeout.$('notice-text').textContent,/结果暂时未知/);assert.doesNotMatch(timeout.$('notice-text').textContent,/请联系管理员/);
  });
  if(process.env.MC_PANEL_BROWSER_TEST==='1')await require('./test-admin-ui.cjs').browserModalStability('gateway');
+ await test('initial pending snapshots retain loading and retry every second before returning to healthy polling',async()=>{
+  const e=environment();let reads=0;e.route=()=>++reads<=2?{pending:true,retry_after:1}:structuredClone(e.data);await e.login();
+  assert.equal(reads,1);assert.equal(e.$('gateway-loading').hidden,false);assert.equal(e.$('gateway-status').textContent,'');assert.equal(e.$('notice-banner').hidden,true);
+  await e.advance(999);assert.equal(reads,1);await e.advance(1);assert.equal(reads,2);assert.equal(e.$('gateway-loading').hidden,false);
+  await e.advance(1000);assert.equal(reads,3);assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.$('gateway-status').textContent,'尚未准备');
+  await e.advance(2999);assert.equal(reads,3);await e.advance(1);assert.equal(reads,4);
+ });
+ await test('a pending response retains rendered content scroll and nodes without DOM or control churn',async()=>{
+  const e=environment();await e.login();const row=e.$('gateway-world-list').children[0];e.$('gateway-dialog').scrollTop=80;const writes=watchGatewayWrites(e);
+  e.route=()=>({pending:true,retry_after:1});await e.panel.refresh();assert.deepEqual(writes,[]);assert.equal(e.$('gateway-loading').hidden,true);assert.equal(e.$('gateway-world-list').children[0],row);
+  e.route=()=>structuredClone(e.data);await e.advance(1000);assert.deepEqual(writes,[]);assert.equal(e.$('gateway-dialog').scrollTop,80);assert.equal(e.$('notice-banner').hidden,true);
+ });
+ await test('closing or signing out cancels pending retry timers without any old-scope reads',async()=>{
+  for(const logout of [false,true]){const e=environment();e.route=()=>({pending:true,retry_after:1});await e.login();const reads=e.calls.length;
+   if(logout)e.panel.setAuthenticated(false,null);else e.panel.close();await e.advance(9000);assert.equal(e.calls.length,reads);assert.equal(e.$('gateway-dialog').open,false);}
+ });
+ await test('warm cached refreshes do not grey controls while stale snapshots disable actions once without churn',async()=>{
+  const e=environment();await e.login();e.data.refreshing=true;e.data.snapshot_age_seconds=.3;const row=e.$('gateway-world-list').children[0],writes=watchGatewayWrites(e);
+  for(let i=0;i<5;i++)await e.panel.refresh();assert.deepEqual(writes,[]);assert.equal(e.$('gateway-check').disabled,false);assert.equal(e.$('gateway-prepare').disabled,false);
+  e.data.snapshot_age_seconds=5;e.data.can_prepare=false;await e.panel.refresh();assert.equal(e.$('gateway-check').disabled,true);assert.equal(e.$('gateway-prepare').disabled,true);
+  writes.length=0;for(let i=0;i<5;i++)await e.panel.refresh();assert.deepEqual(writes,[]);assert.equal(e.$('gateway-world-list').children[0],row);
+  e.data.refreshing=false;e.data.can_prepare=true;await e.panel.refresh();assert.equal(e.$('gateway-check').disabled,false);assert.equal(e.$('gateway-prepare').disabled,false);
+ });
+ await test('a stale cached pre-operation state cannot complete or fail a newly accepted task',async()=>{
+  const e=environment();await e.login();let cached=true;
+  e.route=(url,body)=>body?{message:'queued'}:cached?{...structuredClone(e.data),refreshing:true,snapshot_age_seconds:.3}:{...structuredClone(e.data),status:'prepared',can_enable:true};
+  await e.click('prepare');assert.equal(e.panel.isBusy(),true);await e.advance(3000);assert.equal(e.panel.isBusy(),true);assert.doesNotMatch(e.$('notice-text').textContent,/准备失败/);
+  cached=false;await e.advance(3000);assert.equal(e.panel.isBusy(),false);assert.match(e.$('notice-text').textContent,/已准备/);
+ });
  console.log(`${passed} gateway UI behavior tests passed; mocked API only, no real game operations`);
 })().catch(error=>{console.error(error);process.exitCode=1;});

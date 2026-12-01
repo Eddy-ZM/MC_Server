@@ -9,7 +9,7 @@
   const names = {check:'检查适配',prepare:'准备组件和副本',enable:'启用入口',disable:'停用入口',remove:'备份并移除入口'};
   const actions = Object.keys(names);
   let authenticated=false, identity=null, role=null, selected=null, generation=0, loadVersion=0;
-  let snapshot=null, loading=false, reading=false, rendered=false, mutation=false, action='', timer=null, statusKnown=false;
+  let snapshot=null, loading=false, reading=false, rendered=false, readPending=false, mutation=false, action='', timer=null, statusKnown=false;
   const sectionKeys=new Map();
   const shownRuntimeFailures=new Set();
   let lastRuntimeFailure=null;
@@ -80,6 +80,7 @@
   }
   function allowed(name) {
     if (!actions.includes(name) || !admin() || !statusKnown || loading || mutation || pending() || currentTask || hooks.isBlocked()) return false;
+    if (snapshot.refreshing===true && Number.isFinite(snapshot.snapshot_age_seconds) && snapshot.snapshot_age_seconds>=5) return false;
     if (name==='check') return true;
     return Boolean(stopped() && snapshot['can_'+name]===true);
   }
@@ -111,7 +112,7 @@
   }
   function clearTimer() { if (timer!==null) { window.clearTimeout(timer);timer=null; } }
   function clear() {
-    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;reading=false;rendered=false;currentTask=null;sectionKeys.clear();lastRuntimeFailure=null;
+    const wasBusy=busy();clearTimer();generation++;loadVersion++;selected=null;snapshot=null;loading=false;reading=false;rendered=false;readPending=false;currentTask=null;sectionKeys.clear();lastRuntimeFailure=null;
     $('gateway-title').textContent='存档入口';$('gateway-status').textContent='';$('gateway-reason').textContent='';
     $('gateway-status').dataset.state='';$('gateway-reason').dataset.state='';
     $('gateway-address').textContent='';$('gateway-address-section').hidden=true;
@@ -121,10 +122,10 @@
     updateControls();if(wasBusy!==busy())hooks.onBusyChange();
   }
   function close() { if(dialog.open)dialog.close();clear(); }
-  function schedule() {
+  function schedule(milliseconds=3000) {
     clearTimer();if(!authenticated || !dialog.open || !selected)return;
     const version=generation,id=selected;
-    timer=window.setTimeout(()=>{timer=null;if(active(version,id))void refresh();},3000);
+    timer=window.setTimeout(()=>{timer=null;if(active(version,id))void refresh();},milliseconds);
   }
   function observeCurrentTask(data) {
     if(!currentTask || !currentTask.accepted)return;
@@ -197,7 +198,8 @@
       row.className='gateway-world-row';title.textContent=name;state.textContent=status;row.append(title,state);return row;
     });
     rendered=true;
-    observeCurrentTask(data);updateControls();if(wasBusy!==busy())hooks.onBusyChange();
+    if(data.refreshing!==true)observeCurrentTask(data);
+    updateControls();if(wasBusy!==busy())hooks.onBusyChange();
   }
   async function refresh() {
     if(!authenticated || !dialog.open || !selected || reading || mutation || !hooks.request)return;
@@ -206,13 +208,16 @@
     try {
       const data=await hooks.request('/api/servers/'+id+'/gateway');
       if(!active(version,id) || requestVersion!==loadVersion)return;
+      readPending=data && data.pending===true;
+      if(readPending)return;
       render(data);if(window.PanelNotice.forget)window.PanelNotice.forget('gateway-read:'+id);
     }catch(error){
       if(!active(version,id) || requestVersion!==loadVersion)return;
+      readPending=false;
       const wasBusy=busy();snapshot=null;updateControls();if(wasBusy!==busy())hooks.onBusyChange();
       if(error.status===401){hooks.onUnauthorized();close();}else say(error.message||'入口状态读取失败，将继续检查。','error','gateway-read:'+id);
     }finally{
-      if(active(version,id) && requestVersion===loadVersion){reading=false;loading=false;updateControls();schedule();}
+      if(active(version,id) && requestVersion===loadVersion){reading=false;loading=readPending && !rendered;updateControls();schedule(readPending?1000:3000);}
     }
   }
   function confirmation(name) {

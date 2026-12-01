@@ -1,4 +1,4 @@
-"""Recoverable removal of mutable log hashes; no runtime files are rewritten."""
+"""Runtime integrity with narrow, authenticated component normalization."""
 from __future__ import annotations
 
 import copy
@@ -6,13 +6,70 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import tomllib
 
 JOURNAL='.gateway-runtime-integrity-upgrade.json'
 BACKUPS='.gateway-runtime-integrity-backups'
+PCF_CONFIG='config/proxy-compatible-forge.toml'
+_PCF_DEFAULTS={'version':2.0,'debug':{'enabled':False,'disabledMixins':[]},
+    'advanced':{'modernForwardingVersion':'NO_OVERRIDE'},
+    'crossStitch':{'forceWrapVanillaArguments':False,'forceWrappedArguments':[]}}
 
 
 class RuntimeIntegrityError(ValueError):
     pass
+
+
+def _same_typed(left,right):
+    if type(left) is not type(right):return False
+    if isinstance(left,dict):return left.keys()==right.keys() and all(_same_typed(left[key],right[key]) for key in left)
+    if isinstance(left,list):return len(left)==len(right) and all(_same_typed(a,b) for a,b in zip(left,right))
+    return left==right
+
+
+def _pcf_model(raw):
+    if not isinstance(raw,bytes) or len(raw)>65536:raise ValueError('Invalid component configuration size')
+    value=tomllib.loads(raw.decode('utf-8-sig'))
+    if set(value)-{'forwarding','crossStitch','version','debug','advanced'}:raise ValueError('Unknown component configuration section')
+    forwarding=value.get('forwarding');cross=value.get('crossStitch')
+    if not isinstance(forwarding,dict) or set(forwarding)!={'enabled','mode','secret','approvedProxyHosts'}:raise ValueError('Invalid forwarding configuration')
+    if forwarding['enabled'] is not True or forwarding['mode']!='MODERN' or not isinstance(forwarding['secret'],str) or not re.fullmatch('[a-f0-9]{64}',forwarding['secret']) or not _same_typed(forwarding['approvedProxyHosts'],['127.0.0.1']):raise ValueError('Unsafe forwarding configuration')
+    if not isinstance(cross,dict) or cross.get('enabled') is not True or set(cross)-{'enabled','forceWrapVanillaArguments','forceWrappedArguments'}:raise ValueError('Invalid CrossStitch configuration')
+    # PCF 1.3.1 fills these exact defaults and rewrites comments/whitespace
+    # during its first boot. No additional value or unknown key is equivalent.
+    for section,defaults in _PCF_DEFAULTS.items():
+        if section=='crossStitch':
+            for key,default in defaults.items():
+                if key in cross and not _same_typed(cross[key],default):raise ValueError('Changed CrossStitch default')
+        elif section in value and not _same_typed(value[section],defaults):raise ValueError('Changed component default')
+    return forwarding
+
+
+def runtime_file_matches(manifest,instance,relative,checksum):
+    """Keep exact hashes except fixed PCF's authenticated TOML normalization.
+
+    The original expected hash stays in the canonical private manifest. The
+    baseline and actual pinned bridge JAR are rechecked, never rebaselined.
+    """
+    from gateway_instances import _bytes,_digest,_relative
+    if not isinstance(checksum,str) or not re.fullmatch('[a-f0-9]{64}',checksum):return False
+    path=Path(instance['cwd'])/_relative(relative)
+    if _digest(path)==checksum:return True
+    if relative!=PCF_CONFIG:return False
+    try:
+        if manifest.get('forwarding')!='modern' or relative not in manifest.get('backend_config_paths',[]):return False
+        for argument in [*manifest.get('launch_plan',{}).get('args',[]),*instance['args']]:
+            if isinstance(argument,str) and argument.startswith('@') and _relative(argument[1:]).as_posix().casefold()==relative:return False
+        if manifest.get('base_integrity',{}).get(relative)!=checksum:return False
+        root=Path(manifest['group_root']);baseline=root/'base-runtime'/relative
+        if _digest(baseline)!=checksum:return False
+        from gateway_components import PCF
+        if PCF.get('filename')!='proxy-compatible-forge-1.3.1.jar':return False
+        jar='mods/'+PCF['filename'];pinned=PCF['sha256']
+        if instance.get('launch_integrity',{}).get(jar)!=pinned or manifest['base_integrity'].get(jar)!=pinned or _digest(Path(instance['cwd'])/jar)!=pinned:return False
+        expected=_pcf_model(_bytes(baseline));actual=_pcf_model(_bytes(path))
+        return _same_typed(expected,actual)
+    except (OSError,ValueError,KeyError,TypeError,UnicodeError):return False
 
 
 def is_runtime_log(relative):
@@ -50,7 +107,7 @@ def _verify_nonlog(manifest):
     expected=_description(manifest)
     for instance in expected['instances'].values():
         for name,checksum in instance['launch_integrity'].items():
-            if not isinstance(checksum,str) or not re.fullmatch('[a-f0-9]{64}',checksum) or _digest(Path(instance['cwd'])/_relative(name))!=checksum:
+            if not runtime_file_matches(manifest,instance,name,checksum):
                 raise RuntimeIntegrityError('入口受保护运行文件已改变，未放宽校验')
     _verify_base(manifest)
 

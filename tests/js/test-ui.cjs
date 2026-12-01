@@ -18,6 +18,7 @@ class Element {
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); }
   querySelector(tag) { return this.children.find(child => child.tagName === tag); }
   setAttribute(name, value) { this[name] = value; }
+  getAttribute(name) { return Object.hasOwn(this, name) ? String(this[name]) : null; }
   removeAttribute(name) { delete this[name]; }
   showModal() { this.open = true; this.showCount++; }
   close() { const opened=this.open;this.open = false;if(opened&&typeof this.onclose==='function')this.onclose(); }
@@ -81,6 +82,19 @@ function assertEmptyPasswordForm(env){
   for(const id of ['current-password','new-password','confirm-password'])assert.equal(env.$(id).value,'',id+' must be cleared');
 }
 function submitPassword(env){return env.$('password-form').onsubmit({preventDefault(){}});}
+function watchWrites(nodes){
+  const writes=[];
+  for(const [id,node] of nodes){
+    for(const key of ['textContent','className','hidden','disabled','title','href','download']){
+      if(!Object.hasOwn(node,key))continue;
+      let value=node[key];Object.defineProperty(node,key,{configurable:true,get(){return value;},set(next){writes.push({id,key});value=next;}});
+    }
+    for(const method of ['setAttribute','removeAttribute','replaceChildren']){
+      const original=node[method];node[method]=function(...args){writes.push({id,key:method});return original.apply(this,args);};
+    }
+  }
+  return writes;
+}
 
 (async () => {
   let passed = 0;
@@ -519,6 +533,18 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     env.context.loggedIn(true);await env.context.refreshStatus();
     assert.equal(env.$('notice-banner').hidden,true);
   });
+  await test('cached shutdown completion waits for fresh confirmation without consuming its one-time banner',async()=>{
+    const env=makeEnvironment();await settle();const deadline=Date.now()/1000+60;
+    env.servers[0].shutdown={status:'scheduled',deadline,message:'Scheduled'};await env.context.refreshStatus();
+    env.servers[0].shutdown={status:'completed',deadline,message:'服务器已保存并关闭'};
+    env.routes.set('/api/status',()=>response({refreshing:true,snapshot_age_seconds:2,csrf:'fixture',user:env.user,servers:env.servers}));
+    await env.context.refreshStatus();await env.context.refreshStatus();
+    assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.get('shownShutdownCompletions.size'),0);
+    env.routes.delete('/api/status');await env.context.refreshStatus();
+    assert.match(env.$('notice-text').textContent,/服务器已保存并关闭/);assert.equal(env.get('shownShutdownCompletions.size'),1);
+    [...env.timers.values()].find(value=>value.milliseconds===5000).callback();await env.context.refreshStatus();
+    assert.equal(env.$('notice-banner').hidden,true);
+  });
   await test('available client uses same-origin ZIP link and missing or untrusted URL is disabled', async () => {
     const env = makeEnvironment(); await settle();
     env.servers[0].client = {name:'First Client',version:'1.0',size:1073741824,download_url:'/api/downloads/first'};
@@ -883,6 +909,21 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     const env=makeEnvironment();await settle();env.routes.set('/api/start',()=>{env.servers[0]={...env.server('first',true,'failed'),gateway_failure:{id:'b'.repeat(32),kind:'lobby',message:'立即启动失败'}};return response({message:'开始启动'},202);});
     await env.context.startServer('first');assert.equal(env.$('notice-banner')['data-kind'],'error');assert.match(env.$('notice-text').textContent,/立即启动失败/);
   });
+  await test('cached failure metadata cannot finish a pending launch or consume the next fresh failure warning',async()=>{
+    const env=makeEnvironment();await settle();
+    env.routes.set('/api/start',()=>response({message:'开始启动'},202));
+    env.servers[0]={...env.server('first',true,'failed'),gateway_failure:{id:'6'.repeat(32),kind:'backend',message:'缓存中的旧失败'}};
+    env.routes.set('/api/status',()=>response({refreshing:true,snapshot_age_seconds:2,csrf:'fixture',user:env.user,servers:env.servers}));
+    await env.context.startServer('first');await env.context.refreshStatus();
+    assert.equal(env.get("pendingGatewayLaunches.has('first')"),true);
+    assert.doesNotMatch(env.$('notice-text').textContent,/缓存中的旧失败/);
+    assert.equal(env.get("observedGatewayFailures.get('first')"),null);
+    env.routes.delete('/api/status');env.servers[0].gateway_failure={id:'7'.repeat(32),kind:'backend',message:'本次启动依赖失败'};
+    await env.context.refreshStatus();assert.equal(env.get("pendingGatewayLaunches.has('first')"),false);
+    assert.match(env.$('notice-text').textContent,/本次启动依赖失败.*请联系管理员/);
+    [...env.timers.values()].find(value=>value.milliseconds===5000).callback();await env.context.refreshStatus();
+    assert.equal(env.$('notice-banner').hidden,true);
+  });
   await test('a historical startup failure is silent on the initial login snapshot and after relogin',async()=>{
     const env=makeEnvironment(false);await settle();env.servers[0].gateway_failure={id:'c'.repeat(32),kind:'lobby',message:'HISTORICAL_FAILURE'};
     env.get("authVersion++;loggedIn(true,{id:'player',username:'Player',role:'user'});");await env.context.refreshStatus();assert.equal(env.$('notice-banner').hidden,true);
@@ -998,6 +1039,60 @@ function submitPassword(env){return env.$('password-form').onsubmit({preventDefa
     assert.equal(env.$('current-password').value,'unchanged-current');assert.equal(env.$('new-password').value,'unchanged-next');assert.equal(env.$('confirm-password').value,'unchanged-next');
     assert.equal(view.panel.open,true);assert.equal(view.panel.hidden,false);assert.equal(view.panel.children[0],first);assert.equal(env.$('log-text').scrollTop,175);
     assert.equal(env.calls.filter(call=>call.url==='/api/users/devices').length,1);
+  });
+  await test('pending initial snapshots retry once per second inside one chain without errors or undefined cards',async()=>{
+    const env=makeEnvironment(false);await settle();env.context.loggedIn(true,env.user);let reads=0;
+    env.routes.set('/api/status',()=>++reads<=2?response({pending:true,retry_after:1,csrf:'pending-csrf',user:env.user},202):response({csrf:'ready-csrf',user:env.user,servers:env.servers}));
+    const task=env.context.refreshStatus(true);await settle();assert.equal(reads,1);assert.equal(env.get('cards.size'),0);assert.equal(env.get('authenticated'),true);assert.equal(env.$('notice-banner').hidden,true);
+    for(const tick of env.intervals)tick();await settle();assert.equal(reads,1);
+    env.fireTimeout(1000);await settle();assert.equal(reads,2);assert.equal(env.$('notice-banner').hidden,true);
+    env.fireTimeout(1000);assert.equal(await task,true);assert.equal(reads,3);assert.equal(env.get('cards.size'),2);assert.equal(env.get('csrf'),'ready-csrf');assert.equal(env.$('refresh-status').disabled,false);
+  });
+  await test('pending background snapshots keep existing cards and a queued manual request remains single flight',async()=>{
+    const env=makeEnvironment();await settle();const entry=env.get("cards.get('first')");let reads=0;
+    env.routes.set('/api/status',()=>++reads===1?response({pending:true,retry_after:1,csrf:'pending',user:env.user},202):response({csrf:'ready',user:env.user,servers:env.servers}));
+    const task=env.context.refreshStatus();await settle();const queued=env.context.refreshStatus(true),shared=env.context.refreshStatus(false);await settle();
+    assert.equal(reads,1);assert.equal(env.get("cards.get('first')"),entry);assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.$('refresh-status').disabled,false);
+    env.fireTimeout(1000);await Promise.all([task,queued,shared]);await settle();assert.equal(reads,3);assert.equal(env.get("cards.get('first')"),entry);assert.equal(env.$('refresh-status').disabled,false);
+  });
+  await test('a pending retry cannot fetch an old session and a newer login receives its own snapshot',async()=>{
+    const env=makeEnvironment();await settle();let reads=0;
+    env.routes.set('/api/status',()=>++reads===1?response({pending:true,user:env.user,csrf:'old'},202):response({user:env.user,csrf:'new',servers:env.servers}));
+    const old=env.context.refreshStatus();await settle();env.context.loggedIn(false);env.user={id:'new-user',username:'NewUser',role:'user'};env.get('authVersion++');env.context.loggedIn(true,env.user);
+    const current=env.context.refreshStatus(true);env.fireTimeout(1000);await Promise.all([old,current]);await settle();
+    assert.equal(reads,2);assert.equal(env.get('currentUser.id'),'new-user');assert.equal(env.get('csrf'),'new');assert.equal(env.$('notice-banner').hidden,true);assert.equal(env.get('cards.size'),2);
+    env.routes.set('/api/status',()=>response({pending:true},202));const last=env.context.refreshStatus();await settle();env.context.loggedIn(false);const before=env.calls.length;env.fireTimeout(1000);await last;assert.equal(env.calls.length,before);
+  });
+  await test('unchanged warm and degraded cached snapshots retain every card node without DOM churn',async()=>{
+    const env=makeEnvironment();await settle();env.servers[0]={...env.servers[0],gateway_enabled:true,
+      client:{download_url:'/api/downloads/first',size:1048576},client_selector:{available:true,download_url:'/api/client-components/first',filename:'selector.jar',size:20000,version:'1.1.0'}};
+    await env.context.refreshStatus();const entry=env.get("cards.get('first')");let age=.3;
+    env.routes.set('/api/status',()=>response({refreshing:true,snapshot_age_seconds:age,csrf:'fixture',user:env.user,servers:env.servers}));
+    const nodes=['title','status','port','start','stop','remove','worlds','gateway','shutdownInfo','download','downloadLabel','downloadMeta','selector','selectorHint'].map(key=>[key,entry[key]]);
+    const writes=watchWrites(nodes);for(let i=0;i<5;i++)await env.context.refreshStatus();assert.deepEqual(writes,[]);assert.equal(entry.start.disabled,false);
+    age=6;env.servers[0]={...env.servers[0],can_start:false,can_stop:false};await env.context.refreshStatus();assert.equal(entry.start.disabled,true);
+    writes.length=0;for(let i=0;i<5;i++)await env.context.refreshStatus();assert.deepEqual(writes,[]);assert.equal(env.get("cards.get('first')"),entry);assert.equal(env.$('notice-banner').hidden,true);
+    env.routes.delete('/api/status');env.servers[0]={...env.servers[0],can_start:true};await env.context.refreshStatus();assert.equal(entry.start.disabled,false);
+  });
+  await test('cached snapshots keep a stable refresh label instead of claiming a new observation time',async()=>{
+    const env=makeEnvironment();await settle();assert.match(env.$('status-updated').textContent,/^状态更新于 /);
+    env.routes.set('/api/status',()=>response({refreshing:true,snapshot_age_seconds:2,csrf:'fixture',user:env.user,servers:env.servers}));
+    await env.context.refreshStatus();assert.equal(env.$('status-updated').textContent,'正在刷新，显示最近一次状态');
+    const writes=watchWrites([['status-updated',env.$('status-updated')]]);
+    for(let index=0;index<5;index++)await env.context.refreshStatus();
+    assert.deepEqual(writes,[]);
+    env.routes.delete('/api/status');await env.context.refreshStatus();
+    assert.match(env.$('status-updated').textContent,/^状态更新于 /);assert.equal(writes.length,1);
+  });
+  await test('an old session maintenance response cannot redirect or sign out a newer session',async()=>{
+    const env=makeEnvironment();await settle();const redirects=[];env.context.window.location={pathname:'/',replace:value=>redirects.push(value)};const pending=deferred();env.routes.set('/api/status',()=>pending.promise);
+    const task=env.context.refreshStatus();env.context.loggedIn(false);env.get('authVersion++');env.user={id:'new-user',username:'NewUser',role:'admin'};env.context.loggedIn(true,env.user);
+    pending.resolve(response({code:'maintenance',error:'旧维护响应',maintenance_enabled:true},503));await task;
+    assert.equal(env.get('authenticated'),true);assert.equal(env.get('currentUser.id'),'new-user');assert.equal(env.get('maintenanceActive'),false);assert.deepEqual(redirects,[]);
+  });
+  await test('network deadlines remain ten seconds and timeout text permits server-side busy processing',async()=>{
+    const env=makeEnvironment();await settle();env.routes.set('/api/status',()=>hanging(env.calls.at(-1).options));const task=env.context.refreshStatus();env.fireTimeout(10000);await task;
+    assert.match(env.$('notice-text').textContent,/网站或网络可能繁忙/);assert.doesNotMatch(env.$('notice-text').textContent,/请检查 Tailscale/);assert.equal(env.get('statusBusy'),false);
   });
   console.log(`${passed} frontend behavior tests passed; no real servers or browser sessions touched`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

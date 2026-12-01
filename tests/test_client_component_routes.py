@@ -97,6 +97,7 @@ class ClientComponentHTTPTests(unittest.TestCase):
                 'version': '1.1.0', 'size': len(self.original), 'sha256': self.checksum})
             self.assertNotIn(str(self.root), json.dumps(data))
             self.group['enabled'] = False
+            self.app.read_snapshots.invalidate()
             code, data, _ = self.request('GET', '/api/status')
             self.assertIs(data['servers'][0]['gateway_enabled'], False)
             self.assertIsNone(data['servers'][0]['client_selector'])
