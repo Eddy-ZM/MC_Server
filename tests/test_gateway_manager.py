@@ -100,6 +100,22 @@ class GatewayManagerTests(unittest.TestCase):
         player=self.gateway.snapshot('first',is_admin=False)
         self.assertFalse(player['can_enable']);self.assertFalse(player['can_prepare']);self.assertFalse(player['can_remove'])
 
+    def test_blocked_plan_with_no_detectable_facts_remains_readable_in_public_snapshot(self):
+        # plan_components deliberately starts blocked with facts=None when a
+        # project's game/loader version cannot yet be identified.
+        self.group.update(status='blocked',plan={'schema':1,'status':'blocked','facts':None,
+            'forwarding':None,'artifacts':[],'warnings':[],
+            'reasons':['无法确认 Minecraft 版本'],'requirements':[]})
+        value=self.gateway.snapshot('first',is_admin=True)
+        self.assertEqual(value['status'],'blocked')
+        self.assertIsNone(value['plan']['minecraft'])
+        self.assertIsNone(value['plan']['loader'])
+        self.assertIsNone(value['plan']['forwarding_mode'])
+        self.assertEqual(value['plan']['components'],[])
+        self.assertEqual(value['plan']['warnings'],['无法确认 Minecraft 版本'])
+        self.assertFalse(value['can_enable'])
+        self.assertNotIn(str(self.root),json.dumps(value))
+
     def test_running_and_unknown_source_cannot_prepare_or_enable(self):
         for state in ('running','starting','unknown','cooldown','blocked'):
             self.manager.state=state
@@ -230,7 +246,7 @@ class GatewayManagerTests(unittest.TestCase):
         self.assertEqual(code,200);self.assertEqual([item['id'] for item in data['worlds']],['1'])
         self.assertEqual(self.request('authorize',{'uuid':PLAYER,'name':'ExamplePlayer','server_name':'world-2'})[0],403)
         self.assertEqual(self.request('authorize',{'uuid':OTHER,'name':'OtherPlayer','server_name':'world-2'})[0],200)
-        self.assertEqual(self.request('authorize',{'uuid':OTHER,'name':'OtherPlayer','server_name':'world-999'})[0],403)
+        self.assertEqual(self.request('authorize',{'uuid':OTHER,'name':'OtherPlayer','server_name':'world-999'})[0],404)
 
     def test_unlisted_player_cannot_request_backend_start(self):
         self.enable()
@@ -264,6 +280,103 @@ class GatewayManagerTests(unittest.TestCase):
             with mock.patch.object(self.gateway,'_memory_available',return_value=True),mock.patch.object(self.gateway,'_busy_port',return_value=True):
                 self.assertRaises(GatewayError,self.gateway._spawn_backend,'first','1',self.manifest)
             start.assert_not_called()
+
+    def test_signed_ensure_real_memory_guard_is_typed_safe_and_emits_one_retryable_banner(self):
+        self.enable();self.group['status']='running';self.group['launch_id']='a'*32
+        payload={'uuid':PLAYER,'name':'ExamplePlayer','world_id':'1'}
+        required=self.manifest['instances']['1']['memory_mb']*1024**2+1024**3
+        memory=SimpleNamespace(total=64*1024**3,available=required-1)
+        with mock.patch.object(module.psutil,'virtual_memory',return_value=memory), \
+             mock.patch.object(gateway_instances,'launch_instance') as start, \
+             mock.patch.object(gateway_instances.subprocess,'Popen') as popen:
+            code,data=self.request('ensure',payload)
+            self.assertEqual((code,data['code'],data['ready']),(503,'insufficient_memory',False))
+            self.assertIn('内存不足',data['error']);self.assertIn('请联系管理员',data['error'])
+            first=copy.deepcopy(data['failure'])
+            for _ in range(3):
+                self.assertEqual(self.request('ensure',payload)[1]['failure'],first)
+            start.assert_not_called();popen.assert_not_called()
+        snapshot=self.gateway.snapshot('first',is_admin=True)
+        self.assertEqual(snapshot['failure']['id'],first['id'])
+        self.assertEqual(snapshot['failure']['kind'],'backend')
+        self.assertEqual(self.group['status'],'running')
+        self.assertNotIn('1',self.group.get('failed_worlds',{}))
+        self.assertNotIn('1',self.group.get('processes',{}))
+
+    def test_memory_refusal_can_retry_after_resources_free_and_accepted_spawn_clears_event(self):
+        self.enable();payload={'uuid':PLAYER,'name':'ExamplePlayer','world_id':'1'}
+        required=self.manifest['instances']['1']['memory_mb']*1024**2+1024**3
+        low=SimpleNamespace(total=64*1024**3,available=required-1)
+        high=SimpleNamespace(total=64*1024**3,available=required+1)
+        with mock.patch.object(module.psutil,'virtual_memory',return_value=low):
+            first=self.request('ensure',payload)[1]['failure']['id']
+        def record(key,instance,process,kind):
+            self.group.setdefault('processes',{})['1']=self.process_record(pid=process.pid)
+        with mock.patch.object(module.psutil,'virtual_memory',return_value=high), \
+             mock.patch.object(gateway_instances,'launch_instance',return_value=SimpleNamespace(pid=2468)) as start, \
+             mock.patch.object(self.gateway,'_record_process',side_effect=record), \
+             mock.patch.object(self.gateway,'_backend_online',return_value=0):
+            code,data=self.request('ensure',payload)
+        self.assertEqual((code,data['ready']),(200,True));start.assert_called_once()
+        self.assertNotIn('1',self.group.get('backend_start_blocks',{}))
+        self.assertNotIn('1',self.group.get('failed_worlds',{}))
+        self.assertNotIn('failure',self.group)
+        with mock.patch.object(module,'process_state',return_value=False),mock.patch.object(module.psutil,'virtual_memory',return_value=low):
+            self.assertNotEqual(self.request('ensure',payload)[1]['failure']['id'],first)
+
+    def test_signed_ensure_port_conflict_is_typed_deduplicated_and_does_not_spawn(self):
+        self.enable();payload={'uuid':PLAYER,'name':'ExamplePlayer','world_id':'1'}
+        with mock.patch.object(self.gateway,'_memory_available',return_value=True), \
+             mock.patch.object(self.gateway,'_busy_port',return_value=True), \
+             mock.patch.object(gateway_instances,'launch_instance') as start:
+            code,data=self.request('ensure',payload)
+            self.assertEqual((code,data['code']),(503,'backend_port_busy'))
+            self.assertIn('请联系管理员',data['error'])
+            self.assertEqual(self.request('ensure',payload)[1]['failure']['id'],data['failure']['id'])
+            start.assert_not_called()
+        self.assertNotIn('1',self.group.get('failed_worlds',{}))
+
+    def test_prespawn_launch_failures_return_fixed_code_and_keep_private_details_in_owner_log(self):
+        self.enable();payload={'uuid':PLAYER,'name':'ExamplePlayer','world_id':'1'}
+        for error in (ValueError('C:\\private\\runtime password=DO_NOT_RENDER'),OSError('C:\\private\\missing.jar')):
+            with self.subTest(error=type(error).__name__), \
+                 mock.patch.object(self.gateway,'_memory_available',return_value=True), \
+                 mock.patch.object(gateway_instances,'launch_instance',side_effect=error), \
+                 self.assertLogs(module.LOG,level='ERROR') as logs:
+                code,data=self.request('ensure',payload)
+            self.assertEqual((code,data['code'],data['ready']),(503,'backend_start_failed',False))
+            self.assertIn('请联系管理员',data['error'])
+            self.assertNotIn('private',json.dumps(data));self.assertNotIn('DO_NOT_RENDER',json.dumps(data))
+            self.assertTrue(any('Gateway backend start failed' in value for value in logs.output))
+            self.assertNotIn('1',self.group.get('processes',{}))
+
+    def test_new_gateway_attempt_gets_one_fresh_refusal_event_without_resetting_world_state(self):
+        self.enable();payload={'uuid':PLAYER,'name':'ExamplePlayer','world_id':'1'}
+        with mock.patch.object(self.gateway,'_memory_available',return_value=False):
+            self.group['launch_id']='a'*32
+            first=self.request('ensure',payload)[1]['failure']['id']
+            self.assertEqual(self.request('ensure',payload)[1]['failure']['id'],first)
+            self.group['launch_id']='b'*32
+            second=self.request('ensure',payload)[1]['failure']['id']
+            self.assertNotEqual(first,second)
+            self.assertEqual(self.request('ensure',payload)[1]['failure']['id'],second)
+        self.assertNotIn('1',self.group.get('failed_worlds',{}))
+
+    def test_signed_denials_have_machine_codes_without_changing_untrusted_request_errors(self):
+        self.enable()
+        missing={'uuid':OTHER,'name':'OtherPlayer'}
+        for action,payload in [('catalog',missing),('ensure',dict(missing,world_id='1')),('authorize',dict(missing,server_name='world-1'))]:
+            code,data=self.request(action,payload)
+            self.assertEqual((code,data['code']),(403,'not_whitelisted'))
+        for action,extra in [('ensure',{'world_id':'999'}),('authorize',{'server_name':'world-999'})]:
+            code,data=self.request(action,{'uuid':PLAYER,'name':'ExamplePlayer',**extra})
+            self.assertEqual((code,data['code']),(404,'world_not_found'))
+        self.group['shutdown']={'status':'stopping'}
+        for action,extra in [('catalog',{}),('ensure',{'world_id':'1'}),('authorize',{'server_name':'world-1'})]:
+            code,data=self.request(action,{'uuid':PLAYER,'name':'ExamplePlayer',**extra})
+            self.assertEqual((code,data['code']),(403,'gateway_stopping'))
+        code,data=self.request('catalog',{'uuid':PLAYER,'name':'ExamplePlayer'},address='100.100.100.100')
+        self.assertEqual(code,403);self.assertNotIn('code',data)
 
     def test_backend_rcon_is_loopback_and_bound_to_expected_pid(self):
         record=self.process_record();self.group['processes']['1']=record

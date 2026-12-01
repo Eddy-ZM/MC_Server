@@ -31,6 +31,18 @@ WORLD=re.compile('[1-9][0-9]{0,6}')
 NAME=re.compile('[A-Za-z0-9_]{1,16}')
 BUSY={'checking','preparing'}
 START_TIMEOUT=600
+BACKEND_START_MESSAGES={
+    'insufficient_memory':'内存不足，暂未启动新的存档实例，请联系管理员。',
+    'backend_port_busy':'存档内部端口已被占用，未启动重复实例，请联系管理员。',
+    'backend_start_failed':'存档实例启动未完成，请联系管理员检查服务端日志。',
+}
+
+
+class GatewayBackendBlocked(GatewayError):
+    """A safe, retryable refusal before any backend Java is accepted."""
+    def __init__(self,code):
+        self.code=code
+        super().__init__(BACKEND_START_MESSAGES[code])
 
 
 def process_state(record):
@@ -205,7 +217,8 @@ class GatewayManager(BackendLifecycle):
         return True
 
     def _plan_public(self,plan):
-        facts=plan.get('facts',{})
+        facts=plan.get('facts')
+        if not isinstance(facts,dict):facts={}
         return {'minecraft':facts.get('minecraft'),'loader':facts.get('loader'),
                 'forwarding_mode':plan.get('forwarding'),
                 'components':[{'name':item.get('name',item.get('filename','组件')),'version':item.get('version','')}
@@ -670,18 +683,47 @@ class GatewayManager(BackendLifecycle):
         if identifier in group.get('backend_pending',{}):return
         previous=group.get('processes',{}).get(identifier)
         if process_state(previous) is not False:return
-        if not self._memory_available(instance):raise GatewayError('内存不足，暂未启动新的存档实例')
+        if not self._memory_available(instance):raise GatewayBackendBlocked('insufficient_memory')
         if self._busy_port(instance['port']) or self._busy_port(instance['rcon_port']):
-            raise GatewayError('内部端口已被占用，未启动重复实例')
+            raise GatewayBackendBlocked('backend_port_busy')
         import gateway_instances
         if identifier=='lobby':self._sync_lobby_whitelist(key,manifest,reload_live=False)
         self._remember_log_offset(key,identifier,gateway_instances.instance_log_path(manifest,identifier))
         if manifest.get('source_managed'):
             self._start_isolated_backend(key,identifier,manifest)
+            self._clear_backend_start_block(key,identifier)
             return
         process=gateway_instances.launch_instance(manifest,identifier)
         self._record_process(key,dict(instance,id=identifier),process,kind='backend')
         if identifier!='lobby' and hasattr(self,'track_backend_startup'):self.track_backend_startup(key,identifier)
+        self._clear_backend_start_block(key,identifier)
+
+    def _clear_backend_start_block(self,key,identifier):
+        group=self.groups[key]
+        previous=group.get('backend_start_blocks',{}).pop(identifier,None)
+        if previous is None:return
+        current=group.get('failure')
+        if isinstance(current,dict) and current.get('id')==previous.get('failure',{}).get('id'):
+            group.pop('failure',None)
+        self._save()
+
+    def _backend_start_blocked(self,key,identifier,code):
+        group=self.groups[key];message=BACKEND_START_MESSAGES[code]
+        blocks=group.setdefault('backend_start_blocks',{})
+        previous=blocks.get(identifier)
+        if (not previous or previous.get('code')!=code
+                or previous.get('failure',{}).get('launch_id')!=group.get('launch_id')
+                or not self._public_failure({'failure':previous.get('failure')})):
+            failure={'id':uuid.uuid4().hex,'kind':'backend','message':'存档 #'+identifier+'：'+message,
+                     'occurred_at':self.clock(),'launch_id':group.get('launch_id')}
+            blocks[identifier]={'code':code,'failure':failure}
+            group['failure']=failure
+            self._save()
+        else:failure=previous['failure']
+        # This uses the existing transient event/banner path. It deliberately
+        # never marks failed_worlds: freeing memory/ports permits a normal retry.
+        return 503,{'ready':False,'code':code,'error':message,
+                    'failure':self._public_failure({'failure':failure})}
 
     def _start_isolated_backend(self,key,identifier,manifest):
         group=self.groups[key];generation=uuid.uuid4().hex
@@ -1143,10 +1185,10 @@ class GatewayManager(BackendLifecycle):
                 return 200,{'ok':True,'stop_proxy':stop}
             expected={'uuid','name'}|({'world_id'} if action=='ensure' else {'server_name'} if action=='authorize' else set())
             identity=self._validate_player(payload,expected)
-            if group.get('shutdown',{}).get('status')=='stopping':return 403,{'allowed':False,'error':'入口正在关服'}
+            if group.get('shutdown',{}).get('status')=='stopping':return 403,{'allowed':False,'ready':False,'code':'gateway_stopping','error':'入口正在关服，请稍后重连或联系管理员。'}
             manifest=self._manifest(key)
             if action=='catalog':
-                if not self._allowed_uuid(key,'lobby',identity):return 403,{'allowed':False,'error':'该账号尚未加入存档白名单'}
+                if not self._allowed_uuid(key,'lobby',identity):return 403,{'allowed':False,'code':'not_whitelisted','error':'该账号尚未加入存档白名单，请联系管理员。'}
                 self._sync_lobby_whitelist(key,manifest)
                 catalog=WorldStore(manifest['catalog_entry']).snapshot()
                 worlds=[]
@@ -1160,19 +1202,28 @@ class GatewayManager(BackendLifecycle):
             if action=='authorize':
                 name=payload['server_name'];identifier='lobby' if name=='lobby' else name[6:] if re.fullmatch('world-[1-9][0-9]{0,6}',str(name)) else None
                 if identifier=='lobby' and group.get('prejoin_selection'):return 403,{'allowed':False}
+                if identifier is None or identifier not in manifest['instances']:
+                    return 404,{'allowed':False,'code':'world_not_found','error':'该存档实例不存在，请联系管理员。'}
                 allowed=bool(identifier and identifier in manifest['instances'] and self._allowed_uuid(key,identifier,identity))
-                return (200 if allowed else 403),{'allowed':allowed}
+                if not allowed:return 403,{'allowed':False,'code':'not_whitelisted','error':'该账号不在此存档白名单中，请联系管理员。'}
+                return 200,{'allowed':True}
             if action=='ensure':
                 identifier=payload['world_id']
                 if not isinstance(identifier,str) or not WORLD.fullmatch(identifier) or identifier not in manifest['instances']:
-                    return 404,{'error':'该存档实例不存在'}
-                if not self._allowed_uuid(key,identifier,identity):return 403,{'error':'该账号不在此存档白名单中'}
+                    return 404,{'ready':False,'code':'world_not_found','error':'该存档实例不存在，请联系管理员。'}
+                if not self._allowed_uuid(key,identifier,identity):return 403,{'ready':False,'code':'not_whitelisted','error':'该账号不在此存档白名单中，请联系管理员。'}
                 if group.get('status') in BUSY:return 202,{'ready':False,'state':'repairing'}
                 decision=self.can_ensure_backend(key,identifier)
                 if decision is not None:return decision
-                self._spawn_backend(key,identifier,manifest)
+                try:self._spawn_backend(key,identifier,manifest)
+                except GatewayBackendBlocked as blocked:
+                    return self._backend_start_blocked(key,identifier,blocked.code)
+                except (ValueError,OSError):
+                    LOG.exception('Gateway backend start failed id=%s world=%s',key,identifier)
+                    return self._backend_start_blocked(key,identifier,'backend_start_failed')
                 try:self._backend_online(key,identifier)
                 except (ValueError,OSError):return 202,{'ready':False,'state':'starting','retry_after':2}
+                self._clear_backend_start_block(key,identifier)
                 return 200,{'ready':True,'server_name':'world-'+identifier}
             return 400,{'error':'入口控制操作无效'}
 

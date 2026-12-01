@@ -27,6 +27,24 @@ final class PrejoinSession implements AutoCloseable {
         CompletionStage<Boolean> authorize(String serverName);
     }
     static final String UPDATE_CLIENT = "请下载并使用更新后的 CurseForge 客户端（缺少连接前选档组件）";
+    static final String CONTROLLER_UNAVAILABLE = "存档控制服务暂时不可用，请稍后重连或联系管理员。";
+    private static final class SelectionFailure extends IllegalStateException {
+        private final String userMessage;
+        SelectionFailure(String message) { super(message); userMessage=message; }
+    }
+
+    /** Only our typed, bounded failures may cross the asynchronous login boundary. */
+    static String failureMessage(Throwable error, String fallback) {
+        Throwable current=error;
+        for (int depth=0; current!=null && depth<12; depth++) {
+            if (current instanceof SelectionFailure failure) return failure.userMessage;
+            if (current instanceof ControllerFailure failure) return failure.userMessage();
+            if (!(current instanceof java.util.concurrent.CompletionException) &&
+                !(current instanceof java.util.concurrent.ExecutionException)) break;
+            current=current.getCause();
+        }
+        return fallback;
+    }
     private enum Phase { NEW, SELECTING, STARTING, READY, CLOSED }
     private final String nonce;
     private final List<PrejoinProtocol.World> worlds;
@@ -149,7 +167,7 @@ final class PrejoinSession implements AutoCloseable {
             controller.ensure(chosen).whenComplete((result, error) -> {
                 synchronized (this) {
                     if (phase != Phase.STARTING) return;
-                    if (error != null || result == null) { fail("所选存档暂时无法启动，请稍后重连或联系管理员"); return; }
+                    if (error != null || result == null) { fail(failureMessage(error, "所选存档暂时无法启动，请稍后重连或联系管理员。")); return; }
                     if (!result.ready()) {
                         polling = scheduler.schedule(this::ensure, 2, TimeUnit.SECONDS); return;
                     }
@@ -158,7 +176,7 @@ final class PrejoinSession implements AutoCloseable {
                         controller.authorize(result.serverName()).whenComplete((allowed, authorizationError) -> {
                             synchronized (this) {
                                 if (phase != Phase.STARTING) return;
-                                if (authorizationError != null || !Boolean.TRUE.equals(allowed)) { fail("没有进入该存档的权限，请联系管理员"); return; }
+                                if (authorizationError != null || !Boolean.TRUE.equals(allowed)) { fail(failureMessage(authorizationError,"没有进入该存档的权限，请联系管理员。")); return; }
                                 phase = Phase.READY;
                                 send(PrejoinProtocol.envelope("ready", nonce), "ready", -1);
                             }
@@ -183,7 +201,7 @@ final class PrejoinSession implements AutoCloseable {
 
     synchronized void fail(String message) {
         if (phase == Phase.CLOSED) return;
-        selected.completeExceptionally(new IllegalStateException(message)); finish(); failure.accept(message);
+        selected.completeExceptionally(new SelectionFailure(message)); finish(); failure.accept(message);
     }
 
     private void finish() {

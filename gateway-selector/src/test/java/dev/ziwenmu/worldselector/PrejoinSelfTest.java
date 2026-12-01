@@ -182,6 +182,30 @@ public final class PrejoinSelfTest {
             require(context.session.selection().isCompletedExceptionally() && context.wire.closed,"disconnected connections cannot be revived by a late backend result");
         }
 
+        for (boolean modern:List.of(true,false)) {
+            try(Context context=new Context(modern,1)) {
+                List<String> loginDenials=new ArrayList<>();
+                context.session.selection().exceptionally(error->{
+                    loginDenials.add(PrejoinSession.failureMessage(new java.util.concurrent.CompletionException(error),PrejoinSession.CONTROLLER_UNAVAILABLE));
+                    return null;
+                });
+                context.select();
+                JsonObject denied=new JsonObject();denied.addProperty("code","insufficient_memory");
+                context.controller.backend.completeExceptionally(new java.util.concurrent.CompletionException(ControllerFailure.fromHttp("ensure",503,denied)));
+                require(loginDenials.size()==1 && loginDenials.getFirst().contains("内存不足"),"the actual selection future must preserve controller memory refusal through nested async completion");
+                require(context.failures.size()==1 && loginDenials.getFirst().equals(context.failures.getFirst()),"the login denial and session failure must carry one consistent reason despite callback order");
+                require(!loginDenials.getFirst().contains("更新客户端") && context.controller.authorizeCalls==0 && context.wire.closed,"server resource refusal must never blame the client or route to any backend");
+            }
+        }
+        try(Context context=new Context(true,1)) {
+            context.select();context.controller.backend.complete(new PrejoinSession.Ensure(true,"world-1"));
+            JsonObject denied=new JsonObject();denied.addProperty("code","not_whitelisted");
+            context.controller.allowed.completeExceptionally(ControllerFailure.fromHttp("authorize",403,denied));
+            require(context.failures.getFirst().contains("白名单") && context.session.selection().isCompletedExceptionally(),"a real authorization failure remains distinct and fail-closed");
+        }
+        String privateFailure="D:/private/config.json credential-example";
+        require(PrejoinSession.failureMessage(new java.util.concurrent.CompletionException(new IllegalStateException(privateFailure)),PrejoinSession.CONTROLLER_UNAVAILABLE).equals(PrejoinSession.CONTROLLER_UNAVAILABLE),"untyped exception paths and credentials cannot be copied into a client denial");
+
         List<byte[]> captured=new ArrayList<>();AtomicBoolean disconnected=new AtomicBoolean();
         LegacyPrejoinHandler handler=new LegacyPrejoinHandler(captured::add,()->disconnected.set(true));
         EmbeddedChannel channel=new EmbeddedChannel(handler);

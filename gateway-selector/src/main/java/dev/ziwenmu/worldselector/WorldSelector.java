@@ -42,7 +42,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
-@Plugin(id="world-selector", name="Minecraft World Selector", version="1.1.0", authors={"Ziwen Mu"})
+@Plugin(id="world-selector", name="Minecraft World Selector", version="1.1.1", authors={"Ziwen Mu"})
 public final class WorldSelector {
     private static final Pattern GROUP = Pattern.compile("[a-z0-9-]{1,40}");
     private static final Pattern WORLD = Pattern.compile("[1-9][0-9]{0,8}");
@@ -142,11 +142,16 @@ public final class WorldSelector {
                     .header("X-MC-Gateway-Signature",signature).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
             return http.sendAsync(request,HttpResponse.BodyHandlers.ofInputStream()).thenApply(response -> {
                 try (InputStream input=response.body()) {
-                    if (response.statusCode()!=200 && response.statusCode()!=202) throw new IllegalStateException();
                     if (!response.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT).startsWith("application/json")) throw new IllegalStateException();
                     byte[] raw=input.readNBytes(1048577);if (raw.length>1048576) throw new IllegalStateException();
-                    return new Reply(response.statusCode(),JsonParser.parseString(new String(raw,StandardCharsets.UTF_8)).getAsJsonObject());
-                } catch (Exception exception) { throw new CompletionException(new IllegalStateException("Local controller unavailable")); }
+                    JsonObject payload=JsonParser.parseString(new String(raw,StandardCharsets.UTF_8)).getAsJsonObject();
+                    if (response.statusCode()!=200 && response.statusCode()!=202) {
+                        logger.warn("Local controller action {} refused with HTTP {}",action,response.statusCode());
+                        throw ControllerFailure.fromHttp(action,response.statusCode(),payload);
+                    }
+                    return new Reply(response.statusCode(),payload);
+                } catch (ControllerFailure failure) { throw new CompletionException(failure); }
+                catch (Exception exception) { throw new CompletionException(new IllegalStateException("Local controller unavailable")); }
             });
         } catch (Exception ignored) { return CompletableFuture.failedFuture(new IllegalStateException()); }
     }
@@ -183,7 +188,7 @@ public final class WorldSelector {
                 return CompletableFuture.<Void>completedFuture(null);
             }
         }).exceptionally(error -> {
-            event.setResult(ComponentResult.denied(Component.text("连接前选档验证失败，请更新客户端后重新连接")));
+            event.setResult(ComponentResult.denied(Component.text(PrejoinSession.failureMessage(error,PrejoinSession.CONTROLLER_UNAVAILABLE))));
             Selecting state=selections.get(player.getUniqueId());
             if (state!=null && state.player()==player && selections.remove(player.getUniqueId(),state)) state.session().close();
             authorized.remove(player.getUniqueId(),player);return null;
@@ -225,7 +230,9 @@ public final class WorldSelector {
         };
         PrejoinSession session=new PrejoinSession(HexFormat.of().formatHex(randomNonce),worlds,wire,controller,scheduler,
                 ()->ready && player.isActive() && authorized.get(player.getUniqueId())==player,System::nanoTime,
-                message->{if(player.isActive())player.disconnect(Component.text(message));});
+                // Modern LOGIN is completed/denied by the one LoginEvent future.
+                // A direct disconnect here races that future and masks its reason.
+                message->{if(!wire.modern() && player.isActive())player.disconnect(Component.text(message));});
         return new Selecting(player,session,wire);
     }
 
