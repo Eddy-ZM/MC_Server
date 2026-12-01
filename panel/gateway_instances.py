@@ -740,11 +740,35 @@ def sync_group(manifest,guard=None,ports=None,*,before_commit=None):
             raise
 
 
+def _gateway_compression(instance):
+    """Use the proxy's codec only in a verified copied backend, never its source."""
+    from gateway_compression import KRYPTON_CONFIG, has_krypton, normalize_krypton_config
+    cwd=Path(instance['cwd']);mods=_plain(cwd/'mods')
+    if not mods.is_dir():return
+    mapping={}
+    for index,path in enumerate(mods.iterdir()):
+        if index>=20000:raise InstanceError('入口网络组件条目超过上限')
+        path=_plain(path)
+        if path.is_file() and path.suffix.lower()=='.jar':mapping['mods/'+path.name]=path
+    if not has_krypton(mapping):return
+    path=_plain(cwd/_relative(KRYPTON_CONFIG))
+    before=_bytes(path,65536) if path.exists() else None
+    try:
+        after=normalize_krypton_config(before if before is not None else b'[compression]\nalgorithm="ZLIB"\n')
+    except ValueError as error:
+        raise InstanceError('入口网络压缩配置无法适配，请联系管理员。') from error
+    if before==after:return
+    if KRYPTON_CONFIG in instance.get('launch_integrity',{}):
+        raise InstanceError('入口网络压缩配置受到完整性保护，请联系管理员修复，未修改校验。')
+    _replace(path,after,before)
+
+
 def launch_instance(manifest,instance_id,*,popen=None):
     """Launch one verified copied backend directly, without any BAT or shell."""
     validate_prepared_group(manifest)
     instance=manifest['instances'].get(instance_id)
     if instance is None:raise InstanceError('指定入口实例不存在')
+    _gateway_compression(instance)
     if manifest.get('source_managed'):
         from gateway_isolation import launch
         return launch(manifest,instance_id)
