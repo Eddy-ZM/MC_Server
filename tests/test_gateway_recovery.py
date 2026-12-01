@@ -273,6 +273,77 @@ class GatewayRecoveryTests(unittest.TestCase):
             group.pop('root_created_after')
             self.assertFalse(self.gateway._all_stopped(group))
 
+    def denied_java(self, image=None, *, created=2000):
+        process=mock.Mock()
+        process.info={'name':'java.exe'}
+        process.cwd.side_effect=manager_module.psutil.AccessDenied(pid=9001)
+        process.create_time.return_value=created
+        process.is_running.return_value=True
+        if image is None:process.exe.side_effect=manager_module.psutil.AccessDenied(pid=9001)
+        else:process.exe.return_value=str(image)
+        return process
+
+    def test_rebooted_unrelated_service_image_does_not_block_owned_tree(self):
+        # The service restarted after boot and after this older tree. Its cwd
+        # is denied, but limited-query image identity proves a different JRE.
+        service=self.denied_java(self.case.root/'Bruker/Keycloak/jre/bin/java.exe')
+        group=dict(self.group,root_created_after=1000)
+        before=json.dumps(group,sort_keys=True)
+        with mock.patch.object(manager_module.psutil,'process_iter',return_value=[service]):
+            self.assertTrue(self.gateway._all_stopped(group))
+        self.assertEqual(json.dumps(group,sort_keys=True),before)
+        service.exe.assert_called_once_with()
+
+    def test_denied_cwd_with_known_or_unreadable_image_still_blocks(self):
+        for image in (None,self.case.manifest['instances']['1']['java']):
+            with self.subTest(image=image):
+                process=self.denied_java(image)
+                with mock.patch.object(manager_module.psutil,'process_iter',return_value=[process]):
+                    self.assertFalse(self.gateway._all_stopped(self.group))
+
+    def test_different_image_inside_owned_cwd_is_unregistered_and_blocks(self):
+        process=self.denied_java(self.case.root/'other-jdk/bin/java.exe')
+        process.cwd.side_effect=None
+        process.cwd.return_value=str(self.root/'instances/world-1')
+        with mock.patch.object(manager_module.psutil,'process_iter',return_value=[process]):
+            self.assertFalse(self.gateway._all_stopped(self.group))
+        process.exe.assert_not_called()
+
+    def test_unregistered_image_inside_owned_tree_blocks_even_with_denied_cwd(self):
+        process=self.denied_java(self.root/'unregistered-jre/bin/java.exe')
+        with mock.patch.object(manager_module.psutil,'process_iter',return_value=[process]):
+            self.assertFalse(self.gateway._all_stopped(self.group))
+
+    def test_changed_manifest_cannot_exclude_denied_host_java(self):
+        process=self.denied_java(self.case.root/'Bruker/Keycloak/jre/bin/java.exe')
+        self.manifest_path.write_bytes(self.old_manifest+b'\n ')
+        with mock.patch.object(manager_module.psutil,'process_iter',return_value=[process]):
+            self.assertFalse(self.gateway._all_stopped(self.group))
+
+    def test_backend_only_guard_keeps_same_verified_image_classification(self):
+        process=self.denied_java(self.case.root/'Bruker/Keycloak/jre/bin/java.exe')
+        group=dict(self.group,root=str(self.root/'instances'))
+        with mock.patch.object(manager_module.psutil,'process_iter',return_value=[process]):
+            self.assertTrue(self.gateway._all_stopped(group))
+            process.exe.return_value=self.case.manifest['instances']['1']['java']
+            self.assertFalse(self.gateway._all_stopped(group))
+
+    def test_reused_preboot_pid_is_not_the_recorded_process(self):
+        record=dict(self.case.process_record(),created=1000)
+        process=mock.MagicMock()
+        process.create_time.return_value=2000
+        process.cwd.side_effect=manager_module.psutil.AccessDenied(pid=record['pid'])
+        with mock.patch.object(manager_module.psutil,'Process',return_value=process):
+            self.assertIs(manager_module.process_state(record),False)
+        process.cwd.assert_not_called()
+        self.assertEqual(record['created'],1000)
+
+    def test_pending_launch_blocks_before_unrelated_service_classification(self):
+        group=dict(self.group,backend_pending={'1':{'generation':'fixture'}})
+        with mock.patch.object(manager_module.psutil,'process_iter') as processes:
+            self.assertFalse(self.gateway._all_stopped(group))
+            processes.assert_not_called()
+
     def test_tracked_unknown_process_blocks_even_if_root_missing_or_predates_marker(self):
         group = dict(self.group, root=str(self.case.root / 'not-created'),
                      root_created_after=1000, processes={'1': self.case.process_record()})

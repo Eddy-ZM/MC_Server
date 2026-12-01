@@ -195,6 +195,32 @@ class GatewayManager(BackendLifecycle):
         if not all(process_state(item) is False for item in group.get('processes',{}).values()):return False
         root=group.get('root')
         if not root:return True
+        images=None
+        def registered_images():
+            # Do not call _manifest here: its recovery guard calls us. Only a
+            # hash-pinned owned manifest can prove which Java images belong to
+            # this tree, including the narrower backend-only repair guard.
+            owner=plain(self.runtime_root/group['id'],exists=True,directory=True)
+            if canonical(root) not in {canonical(owner),canonical(owner/'instances')}:
+                raise ValueError('Unrecognized process-scan root')
+            raw=read(plain(owner/'gateway-group.json',exists=True,directory=False))
+            if hashlib.sha256(raw).hexdigest() not in {
+                    group.get('manifest_sha256'),group.get('sync_expected_sha256')}:
+                raise ValueError('Unverified process-scan manifest')
+            manifest=json.loads(raw)
+            if manifest.get('group_id')!=group['id'] or canonical(manifest['group_root'])!=canonical(owner):
+                raise ValueError('Unrecognized process-scan manifest')
+            paths=[manifest['launch_plan']['java']]
+            paths.extend(item['java'] for item in manifest['instances'].values())
+            # Conservatively retain every other configured/recorded image too:
+            # denied cwd access for a known runtime is never an exclusion.
+            paths.extend(item['java'] for item in self.manager.servers.values())
+            for item in self.groups.values():
+                if item.get('proxy'):paths.append(item['proxy']['java'])
+                paths.extend(record['java'] for record in item.get('processes',{}).values())
+            if not paths or any(not isinstance(value,str) or not value or not Path(value).is_absolute() for value in paths):
+                raise ValueError('Unverified Java image identity')
+            return {canonical(value) for value in paths}
         try:
             root=Path(root)
             plain(root)
@@ -205,14 +231,23 @@ class GatewayManager(BackendLifecycle):
                     if Path(process.cwd()).resolve().is_relative_to(root):return False
                 except psutil.NoSuchProcess:continue
                 except (psutil.Error,OSError):
-                    # Elevated host Java processes can be uninspectable. A
-                    # process already alive before this owned tree existed
-                    # cannot be one of its backend launches. New/unidentified
-                    # children still fail closed, as do all tracked records.
+                    # A host service may expose its image via Windows limited
+                    # process-query rights while denying cwd access. Service
+                    # birth time changes at reboot, so tree age alone cannot
+                    # distinguish it from an unregistered owned Java child.
                     try:
                         if process.create_time()<group.get('root_created_after',0):continue
-                    except (psutil.Error,OSError):pass
-                    return False
+                        image=process.exe()
+                        if not isinstance(image,str) or not image or not Path(image).is_absolute():return False
+                        if images is None:images=registered_images()
+                        if Path(image).resolve().is_relative_to(self.runtime_root/group['id']):return False
+                        if canonical(image) in images:return False
+                        if not process.is_running():continue
+                        # A positively different kernel-reported Java image
+                        # cannot be one of our admitted launch identities.
+                        continue
+                    except psutil.NoSuchProcess:continue
+                    except (psutil.Error,OSError,KeyError,TypeError,ValueError):return False
         except (psutil.Error,OSError):return False
         return True
 
