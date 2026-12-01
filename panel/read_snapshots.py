@@ -101,7 +101,7 @@ class BoundedReadSnapshots:
             value=entry.value
             pending=value is _MISSING
             result={'value':None,'pending':pending,
-                    'refreshing':entry.token is not None and not self._closed,
+                    'refreshing':(entry.token is not None or entry.expired) and not self._closed,
                     'age_seconds':None if entry.produced_at is None else max(0.,self._clock()-entry.produced_at),
                     'failed':bool(entry.failed or self._closed)}
         if not pending:

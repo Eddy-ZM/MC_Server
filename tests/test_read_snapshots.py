@@ -129,6 +129,20 @@ class ReadSnapshotTests(unittest.TestCase):
         self.assertNotIn(0,cache._entries)
         self.assertEqual(len(cache._entries),3)
 
+    def test_invalidation_during_warm_completion_never_labels_baseline_fresh(self):
+        cache=self.cache()
+        cache.get('key',lambda:{'v':'baseline'})
+        cache.invalidate('key')
+        def obsolete():
+            # A successful POST can expire this exact in-flight generation.
+            cache.invalidate('key')
+            return {'v':'discarded old generation'}
+        result=cache.get('key',obsolete)
+        self.assertEqual(result['value'],{'v':'baseline'})
+        self.assertFalse(result['pending'])
+        self.assertTrue(result['refreshing'])
+        self.assertEqual(cache.get('key',lambda:{'v':'current'})['value'],{'v':'current'})
+
     def test_lru_reuses_idle_keys_without_evicting_active_or_replaying_old_values(self):
         cache=self.cache(max_workers=1,max_keys=2)
         cache.get('replaceable',lambda:{'v':'old'})
