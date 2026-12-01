@@ -1,9 +1,12 @@
 import hashlib
 import json
+import json
 from pathlib import Path
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
+import gateway_client_components as components
 
 from gateway_compression import KRYPTON_CONFIG, MAX_CONFIG_BYTES, has_krypton, normalize_krypton_config
 from pack_analysis import PackError
@@ -59,12 +62,25 @@ class CompressionExportTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.source = self.root / 'source'
         self.source.mkdir()
         self.analysis = {'name':'Krypton Fixture', 'version':'1', 'minecraft':'1.20.1', 'loader_kind':'forge',
                          'loader_version':'47.4.13', 'java_major':17, 'source_kind':'client',
                          'root_relative':'.', 'content_relative':'.', 'references':[], 'downloads':[]}
+        # Exercise the real selector registry without depending on locally
+        # deployed JARs, which are deliberately absent from the public repo.
+        registry = self.root / 'client-selectors'
+        registry.mkdir()
+        selector = registry / 'mc-world-selector-client-forge-1.20.1-fixture.jar'
+        with zipfile.ZipFile(selector, 'w') as archive:
+            archive.writestr(components.MARKER, json.dumps({
+                'component':components.COMPONENT, 'protocol':1,
+                'minecraft':'1.20.1', 'loader':'forge', 'version':'fixture'}))
+        (registry/'catalog.json').write_text(json.dumps({'schema':1, 'components':[{
+            'minecraft':'1.20.1', 'loader':'forge', 'filename':selector.name,
+            'sha256':hashlib.sha256(selector.read_bytes()).hexdigest()}]}), 'utf-8')
+        self.enterContext(mock.patch.object(components, 'ROOT', registry))
 
     def file(self, name, data):
         path = self.source / name
