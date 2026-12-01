@@ -20,6 +20,7 @@ EXCLUDED = {'.panel-gateways','world', 'worlds', 'saves', 'playerdata', 'players
             'config', 'defaultconfigs', 'kubejs', 'scripts', 'datapacks', 'verification', 'maintenance'}
 ARCHIVE = re.compile(r'backup|archive|diagnostic', re.I)
 SCRIPTS = ('run.bat', 'startserver.bat', 'serverstart.bat', 'start-server.bat', 'start.bat')
+HELPER_SCRIPT = re.compile(r'install|uninstall|update|setup|repair|backup|restore|cleanup|client|stop|diagnostic|卸载|安装|修复|更新|备份|恢复|客户端|关服|停止', re.I)
 PROP = re.compile(r'^\s*(server-port|online-mode|enable-rcon|rcon\.port)\s*(?:[=:]\s*|\s+)(.*?)\s*$')
 PORT_SUFFIX = re.compile(r'_\((\d{4,5})\)$')
 
@@ -70,11 +71,14 @@ def _properties(path):
 
 def _script(root):
     files = {}
+    fallback = []
     for path in root.iterdir():
         if path.name.lower() in SCRIPTS:
             if not _plain(path) or not path.is_file():
                 raise PackError('启动脚本不可使用链接')
             files.setdefault(path.name.lower(), []).append(path)
+        elif path.suffix.lower()=='.bat' and _plain(path) and path.is_file() and not HELPER_SCRIPT.search(path.stem):
+            fallback.append(path)
     for name in SCRIPTS:
         choices = files.get(name, [])
         if len(choices)>1:
@@ -87,7 +91,26 @@ def _script(root):
             if not text.strip():
                 raise PackError('启动脚本为空')
             return chosen, text
-    raise PackError('未找到常用的本地 BAT 启动脚本')
+    if len(fallback)>64:
+        raise PackError('可选 BAT 脚本过多，无法安全确定开服入口')
+    launchers=[]
+    for path in sorted(fallback,key=lambda item:item.name.casefold()):
+        text=_text(path,MAX_SCRIPT)
+        for line in text.splitlines():
+            # A custom-named owner BAT is eligible only with a Java launch
+            # command, not ECHO/REM text or an installer/helper invocation.
+            line=re.sub(r'^\s*@?\s*call\s+', '',line,flags=re.I)
+            command=re.match(r'^\s*@?\s*(?:"([^"]+)"|(\S+))\s+(.+)$',line)
+            if not command:continue
+            executable=(command[1] or command[2]).replace('\\','/').rsplit('/',1)[-1]
+            if not (executable.lower() in ('java','java.exe') or re.fullmatch(r'%(?:java|java_exe|java_bin|java_cmd|javacmd)%',executable,re.I)):continue
+            arguments=command[3]
+            if re.search(r'--install(?:server|client)\b',arguments,re.I):continue
+            if re.search(r'(?:^|\s)(?:-jar\s+|@\S|(?:cpw\.mods\.|net\.(?:minecraft|neoforged|fabricmc)\.|org\.quiltmc\.))',arguments,re.I):
+                launchers.append((path,text));break
+    if len(launchers)==1:return launchers[0]
+    if len(launchers)>1:raise PackError('存在多个自定义 BAT 开服入口，请保留一个或使用 run.bat 等常用名称')
+    raise PackError('未找到常用或可唯一识别的本地 BAT 开服入口')
 
 
 def _metadata_plain(root):

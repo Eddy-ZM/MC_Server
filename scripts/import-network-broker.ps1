@@ -1,10 +1,10 @@
 param([switch]$Once)
-# Capability sentinel: windows-appcontainer-gateway-v1. Inbound -is only.
+# Capability sentinel: windows-appcontainer-gateway-v1. Inbound-only dynamic WFP lease.
 $ErrorActionPreference='Stop'
 $panelConfig='D:\MinecraftStartPanel\config.json'
 $serverRoot='D:\MinecraftServer'
 $importRoot='D:\MinecraftImportWork'
-$helpers=@{}
+$inboundLease=$null
 $lastAuthUpdate=[DateTime]::MinValue
 $authPolicy=Join-Path $PSScriptRoot 'import-auth-firewall.ps1'
 # Read-only -Once mode must not change firewall policy.
@@ -34,6 +34,140 @@ public static class MinecraftContainerSid {
   try {string[] args=new string[count];for(int i=0;i<count;i++) args[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(vector,i*IntPtr.Size));return args;}
   finally {LocalFree(vector);}
  }
+}
+'@
+
+# CheckNetIsolation -is registers a fixed provider GUID and accepts one SID;
+# separate instances collide. One SYSTEM-owned dynamic session admits the exact
+# registered SID set and automatically withdraws its filters on process exit.
+# Mirrors Microsoft's inbound ALE/AppIsolation permission, narrowed to TCP,
+# IPv4 localhost endpoints and the private backend port range. No outbound API.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text.RegularExpressions;
+
+public interface IMinecraftInboundEngine : IDisposable {
+ void Begin(); ulong Add(string sid,bool gateway); void Delete(ulong id); void Commit(); void Abort();
+}
+public sealed class MinecraftInboundLease : IDisposable {
+ readonly IMinecraftInboundEngine engine;
+ Dictionary<string,ulong> filters=new Dictionary<string,ulong>(StringComparer.Ordinal);
+ Dictionary<string,bool> policies=new Dictionary<string,bool>(StringComparer.Ordinal);
+ bool disposed;
+ public MinecraftInboundLease():this(new MinecraftNativeInboundEngine()){}
+ public MinecraftInboundLease(IMinecraftInboundEngine engine){if(engine==null)throw new ArgumentNullException("engine");this.engine=engine;}
+ public int Count {get{return filters.Count;}}
+ public bool Closed {get{return disposed;}}
+ public void Update(string[] input){Update(input,new string[0]);}
+ public void Update(string[] gateways,string[] legacy){
+  if(disposed)throw new ObjectDisposedException("MinecraftInboundLease");
+  bool begun=false;
+  try {
+   if(gateways==null || legacy==null || gateways.Length+legacy.Length>1024)throw new ArgumentException("Invalid registered inbound SID set");
+   SortedSet<string> wanted=new SortedSet<string>(StringComparer.Ordinal);
+   Dictionary<string,bool> wantedPolicies=new Dictionary<string,bool>(StringComparer.Ordinal);
+   foreach(bool gateway in new[]{true,false})foreach(string sid in gateway?gateways:legacy){
+    if(sid==null || sid.Length>180 || !Regex.IsMatch(sid,@"\AS-1-15-2-(?:[0-9]+-){6}[0-9]+\z"))throw new ArgumentException("Invalid registered AppContainer SID");
+    SecurityIdentifier parsed=new SecurityIdentifier(sid);
+    if(parsed.Value!=sid)throw new ArgumentException("Noncanonical AppContainer SID");
+    if(wantedPolicies.ContainsKey(sid)&&wantedPolicies[sid]!=gateway)throw new ArgumentException("Conflicting registered SID role");
+    wanted.Add(sid);wantedPolicies[sid]=gateway;
+   }
+   bool unchanged=wanted.Count==filters.Count;
+   foreach(string sid in wanted)if(!filters.ContainsKey(sid)||policies[sid]!=wantedPolicies[sid]){unchanged=false;break;}
+   if(unchanged)return;
+   Dictionary<string,ulong> next=new Dictionary<string,ulong>(filters,StringComparer.Ordinal);
+   engine.Begin();begun=true;
+   foreach(string sid in new List<string>(next.Keys))if(!wanted.Contains(sid)||policies[sid]!=wantedPolicies[sid]){engine.Delete(next[sid]);next.Remove(sid);}
+   foreach(string sid in wanted)if(!next.ContainsKey(sid))next.Add(sid,engine.Add(sid,wantedPolicies[sid]));
+   engine.Commit();begun=false;filters=next;policies=wantedPolicies;
+  }catch{
+   if(begun){try{engine.Abort();}catch{}}
+   // Unknown registry or engine state must not retain a stale permission.
+   Dispose();throw;
+  }
+ }
+ public void Dispose(){if(disposed)return;disposed=true;filters.Clear();policies.Clear();engine.Dispose();}
+}
+
+public sealed class MinecraftNativeInboundEngine : IMinecraftInboundEngine {
+ [StructLayout(LayoutKind.Sequential)] public struct Display {public IntPtr name,description;}
+ [StructLayout(LayoutKind.Sequential)] public struct Session {public Guid key;public Display display;public uint flags,timeout,pid;public IntPtr sid,username;public int kernel;}
+ [StructLayout(LayoutKind.Explicit,Size=16)] public struct Value {
+  [FieldOffset(0)] public uint type;[FieldOffset(8)] public ulong number;[FieldOffset(8)] public IntPtr pointer;
+ }
+ [StructLayout(LayoutKind.Sequential)] public struct Condition {public Guid field;public uint match;public Value value;}
+ [StructLayout(LayoutKind.Sequential)] public struct Range {public Value low,high;}
+ [StructLayout(LayoutKind.Explicit,Size=200)] public struct Filter {
+  [FieldOffset(0)] public Guid key;[FieldOffset(16)] public Display display;[FieldOffset(32)] public uint flags;
+  [FieldOffset(40)] public IntPtr provider;[FieldOffset(64)] public Guid layer;[FieldOffset(80)] public Guid sublayer;
+  [FieldOffset(96)] public Value weight;[FieldOffset(112)] public uint count;[FieldOffset(120)] public IntPtr conditions;
+  [FieldOffset(128)] public uint action;[FieldOffset(152)] public Guid context;[FieldOffset(168)] public IntPtr reserved;
+  [FieldOffset(176)] public ulong id;[FieldOffset(184)] public Value effective;
+ }
+ static readonly Guid Layer=new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650"),Sublayer=new Guid("ffe221c3-92a8-4564-a59f-dafb70756020");
+ static readonly Guid Package=new Guid("71bc78fa-f17c-4997-a602-6abb261f351c"),Flags=new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
+ static readonly Guid Protocol=new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7"),Local=new Guid("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957");
+ static readonly Guid Remote=new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045"),Port=new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
+ IntPtr handle;
+ [DllImport("fwpuclnt.dll",CharSet=CharSet.Unicode)] static extern uint FwpmEngineOpen0(string server,uint auth,IntPtr identity,ref Session session,out IntPtr engine);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineClose0(IntPtr engine);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionBegin0(IntPtr engine,uint flags);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionCommit0(IntPtr engine);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionAbort0(IntPtr engine);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterAdd0(IntPtr engine,ref Filter filter,IntPtr descriptor,out ulong id);
+ [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteById0(IntPtr engine,ulong id);
+ static void Check(uint result){if(result!=0)throw new Win32Exception(unchecked((int)result),"Registered inbound WFP operation failed: 0x"+result.ToString("x8"));}
+ public static Dictionary<string,int> Layout(){return new Dictionary<string,int>{
+  {"Session.size",Marshal.SizeOf(typeof(Session))},{"Value.size",Marshal.SizeOf(typeof(Value))},{"Condition.size",Marshal.SizeOf(typeof(Condition))},{"Range.size",Marshal.SizeOf(typeof(Range))},{"Filter.size",Marshal.SizeOf(typeof(Filter))},
+  {"Session.flags",(int)Marshal.OffsetOf(typeof(Session),"flags")},{"Session.sid",(int)Marshal.OffsetOf(typeof(Session),"sid")},
+  {"Condition.value",(int)Marshal.OffsetOf(typeof(Condition),"value")},{"Filter.layer",(int)Marshal.OffsetOf(typeof(Filter),"layer")},
+  {"Filter.conditions",(int)Marshal.OffsetOf(typeof(Filter),"conditions")},{"Filter.action",(int)Marshal.OffsetOf(typeof(Filter),"action")},
+  {"Filter.context",(int)Marshal.OffsetOf(typeof(Filter),"context")},{"Filter.reserved",(int)Marshal.OffsetOf(typeof(Filter),"reserved")},{"Filter.id",(int)Marshal.OffsetOf(typeof(Filter),"id")},{"Filter.effective",(int)Marshal.OffsetOf(typeof(Filter),"effective")}};}
+ public static void ValidateAbi(){
+  if(IntPtr.Size!=8)throw new PlatformNotSupportedException("64-bit inbound broker required");
+  var values=Layout();var expected=new Dictionary<string,int>{{"Session.size",72},{"Value.size",16},{"Condition.size",40},{"Range.size",32},{"Filter.size",200},{"Session.flags",32},{"Session.sid",48},{"Condition.value",24},{"Filter.layer",64},{"Filter.conditions",120},{"Filter.action",128},{"Filter.context",152},{"Filter.reserved",168},{"Filter.id",176},{"Filter.effective",184}};
+  foreach(var item in expected)if(values[item.Key]!=item.Value)throw new PlatformNotSupportedException("Inbound WFP ABI mismatch");
+ }
+ public MinecraftNativeInboundEngine(){
+  ValidateAbi();Session session=new Session{key=Guid.NewGuid(),flags=1,timeout=3000};
+  Check(FwpmEngineOpen0(null,0xffffffff,IntPtr.Zero,ref session,out handle));
+ }
+ void Open(){if(handle==IntPtr.Zero)throw new ObjectDisposedException("MinecraftNativeInboundEngine");}
+ public void Begin(){Open();Check(FwpmTransactionBegin0(handle,0));}
+ public void Commit(){Open();Check(FwpmTransactionCommit0(handle));}
+ public void Abort(){Open();Check(FwpmTransactionAbort0(handle));}
+ public void Delete(ulong id){Open();Check(FwpmFilterDeleteById0(handle,id));}
+ static Condition Match(Guid field,uint match,uint type,ulong number){return new Condition{field=field,match=match,value=new Value{type=type,number=number}};}
+ public static Condition[] BuildConditions(IntPtr sid,IntPtr range){return BuildConditions(sid,range,true);}
+ public static Condition[] BuildConditions(IntPtr sid,IntPtr range,bool gateway){
+  if(!gateway)return new Condition[]{new Condition{field=Package,match=0,value=new Value{type=13,pointer=sid}},Match(Flags,6,3,1)};
+  return new Condition[]{
+  new Condition{field=Package,match=0,value=new Value{type=13,pointer=sid}},Match(Flags,6,3,1),Match(Protocol,0,1,6),
+  Match(Local,0,3,0x7f000001),Match(Remote,0,3,0x7f000001),new Condition{field=Port,match=5,value=new Value{type=0x102,pointer=range}}};}
+ public static Range BuildRange(){return new Range{low=new Value{type=2,number=32000},high=new Value{type=2,number=65535}};}
+ public static Filter BuildFilter(IntPtr conditions,IntPtr weight,IntPtr name){return BuildFilter(conditions,weight,name,6);}
+ public static Filter BuildFilter(IntPtr conditions,IntPtr weight,IntPtr name,uint count){return new Filter{
+  key=Guid.NewGuid(),display=new Display{name=name},layer=Layer,sublayer=Sublayer,weight=new Value{type=4,pointer=weight},
+  count=count,conditions=conditions,action=0x1002};}
+ public ulong Add(string sid,bool gateway){
+  Open();List<IntPtr> memory=new List<IntPtr>();
+  try{
+   SecurityIdentifier identity=new SecurityIdentifier(sid);byte[] bytes=new byte[identity.BinaryLength];identity.GetBinaryForm(bytes,0);
+   IntPtr sidMemory=Marshal.AllocHGlobal(bytes.Length);memory.Add(sidMemory);Marshal.Copy(bytes,0,sidMemory,bytes.Length);
+   IntPtr range=Marshal.AllocHGlobal(32);memory.Add(range);Marshal.StructureToPtr(BuildRange(),range,false);
+   Condition[] values=BuildConditions(sidMemory,range,gateway);IntPtr conditions=Marshal.AllocHGlobal(40*values.Length);memory.Add(conditions);
+   for(int i=0;i<values.Length;i++)Marshal.StructureToPtr(values[i],IntPtr.Add(conditions,40*i),false);
+   IntPtr weight=Marshal.AllocHGlobal(8);memory.Add(weight);Marshal.WriteInt64(weight,-1);
+   IntPtr name=Marshal.StringToHGlobalUni("Minecraft registered inbound loopback");memory.Add(name);
+   Filter filter=BuildFilter(conditions,weight,name,(uint)values.Length);ulong id;Check(FwpmFilterAdd0(handle,ref filter,IntPtr.Zero,out id));return id;
+  }finally{for(int i=memory.Count-1;i>=0;i--)Marshal.FreeHGlobal(memory[i]);}
+ }
+ public void Dispose(){if(handle==IntPtr.Zero)return;IntPtr value=handle;handle=IntPtr.Zero;Check(FwpmEngineClose0(value));}
 }
 '@
 
@@ -180,6 +314,7 @@ function Get-RegisteredProfiles {
 }
 
 try {
+    if(-not $Once){$inboundLease=New-Object MinecraftInboundLease}
     do {
         if(-not $Once -and ([DateTime]::UtcNow-$lastAuthUpdate).TotalSeconds -ge 300){
             Update-MinecraftAuthFirewall | Out-Null
@@ -187,27 +322,12 @@ try {
         }
         try {$registered=Get-RegisteredProfiles} catch {$registered=@{}}
         if($Once){[ordered]@{registeredProfiles=@($registered.Values);registeredSids=@($registered.Keys);outboundExemptionsAdded=$false;gatewayBackendSupport='windows-appcontainer-gateway-v1'} | ConvertTo-Json -Depth 3;break}
-        foreach($sid in @($helpers.Keys)){
-            if(-not $registered.ContainsKey($sid) -or $helpers[$sid].HasExited){
-                if(-not $helpers[$sid].HasExited){$helpers[$sid].Kill()}
-                $helpers[$sid].Dispose();$helpers.Remove($sid)
-            }
-        }
-        foreach($sid in $registered.Keys){
-            if($helpers.ContainsKey($sid)){continue}
-            $info=New-Object Diagnostics.ProcessStartInfo
-            $info.FileName=Join-Path $env:SystemRoot 'System32\CheckNetIsolation.exe'
-            $info.Arguments='LoopbackExempt -is -p='+$sid
-            $info.UseShellExecute=$false;$info.CreateNoWindow=$true
-            $process=New-Object Diagnostics.Process
-            $process.StartInfo=$info
-            if($process.Start()){$helpers[$sid]=$process}else{$process.Dispose()}
-        }
+        $gatewaySids=@($registered.Keys|Where-Object{$registered[$_] -cmatch '^ZiwenMu[.]MinecraftImport[.]gateway[.][a-f0-9]{32}$'})
+        $legacySids=@($registered.Keys|Where-Object{$registered[$_] -cmatch '^ZiwenMu[.]MinecraftImport[.]server[.][a-f0-9]{32}$'})
+        if($gatewaySids.Count+$legacySids.Count -ne $registered.Count){throw 'Registered inbound role cannot be verified'}
+        $inboundLease.Update([string[]]$gatewaySids,[string[]]$legacySids)
         Start-Sleep -Seconds 3
     } while($true)
 } finally {
-    foreach($process in $helpers.Values){
-        if(-not $process.HasExited){$process.Kill()}
-        $process.Dispose()
-    }
+    if($null -ne $inboundLease){$inboundLease.Dispose()}
 }

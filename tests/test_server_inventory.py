@@ -142,6 +142,47 @@ class InventoryTests(unittest.TestCase):
         (path/'run.bat').unlink()
         self.assertEqual(self.discover()['servers'][0]['script'], str(path/'ServerStart.bat'))
 
+    def test_unique_chinese_bat_with_java_variable_is_discovered_read_only(self):
+        path=self.server('刀剑异闻录/SST Server v2.2.3',25565,script='点击这里开服.bat')
+        (path/'点击这里开服.bat').write_text('@echo off\nset "JAVA_EXE=C:\\trusted\\java.exe"\n"%JAVA_EXE%" @cs.txt @libraries/net/minecraftforge/forge/1.20.1-47.4.0/win_args.txt %*\nif not "%SST_NO_PAUSE%"=="1" pause\n','utf-8')
+        (path/'server.jar').unlink();args=path/'libraries/net/minecraftforge/forge/1.20.1-47.4.0/win_args.txt';args.parent.mkdir(parents=True);args.write_text('net.minecraftforge.bootstrap.ForgeBootstrap\n')
+        original={file.relative_to(path):file.read_bytes() for file in path.rglob('*') if file.is_file()}
+        with patch.object(subprocess,'Popen',side_effect=AssertionError('Discovery must not launch processes')):
+            result=self.discover()
+        self.assertEqual(result['skipped'],[]);self.assertEqual(len(result['servers']),1)
+        entry=result['servers'][0];self.assertEqual(entry['cwd'],str(path));self.assertEqual(entry['script'],str(path/'点击这里开服.bat'));self.assertEqual(entry['java_major'],17)
+        self.assertEqual({file.relative_to(path):file.read_bytes() for file in path.rglob('*') if file.is_file()},original)
+        self.config['servers']=[entry];self.assertEqual(self.discover()['servers'],[])
+
+    def test_custom_launcher_ignores_helpers_but_refuses_ambiguous_java_entries(self):
+        path=self.server(script='点击这里开服.bat')
+        (path/'repair.bat').write_text('java -jar server.jar nogui\n')
+        (path/'安装服务器.bat').write_text('java -jar server.jar --installServer\n')
+        (path/'说明.bat').write_text('echo java -jar server.jar nogui\nrem java -jar server.jar nogui\n')
+        self.assertEqual(self.discover()['servers'][0]['script'],str(path/'点击这里开服.bat'))
+        (path/'另一个入口.bat').write_text('call java -jar server.jar nogui\n')
+        result=self.discover();self.assertEqual(result['servers'],[]);self.assertIn('多个',result['skipped'][0]['reason'])
+        (path/'run.bat').write_text('java -jar server.jar nogui\n')
+        self.assertEqual(self.discover()['servers'][0]['script'],str(path/'run.bat'))
+
+    def test_helper_or_echo_only_bats_are_not_selected_as_custom_launchers(self):
+        path=self.server(script='repair.bat')
+        (path/'echo-only.bat').write_text('@echo java -jar server.jar nogui\n')
+        self.assertEqual(self.discover()['servers'],[])
+
+    def test_nested_forge_neoforge_fabric_serverpack_metadata_selects_java(self):
+        scenarios=(('Forge/serverpack',25565,'net/minecraftforge/forge/1.20.1-47.4.0',17),('Neo/wrapper/serverpack',25566,'net/neoforged/neoforge/21.1.200',21),('Fabric/serverpack',25567,None,17))
+        for name,port,library,major in scenarios:
+            path=self.server(name,port,script='开服.bat');(path/'server.jar').unlink()
+            if library:
+                args=path/'libraries'/library/'win_args.txt';args.parent.mkdir(parents=True);args.write_text('net.example.Main\n')
+                (path/'开服.bat').write_text('java @libraries/'+library+'/win_args.txt nogui\n')
+            else:
+                (path/'fabric-server-mc.1.19.2-loader.0.16.9-launcher.1.0.1.jar').write_bytes(b'fixture-not-executed')
+                (path/'开服.bat').write_text('java -jar fabric-server-mc.1.19.2-loader.0.16.9-launcher.1.0.1.jar nogui\n')
+        result=self.discover();self.assertEqual(result['skipped'],[])
+        self.assertEqual({entry['name']:entry['java_major'] for entry in result['servers']},{'Forge':17,'Neo':21,'Fabric':17})
+
     def test_no_script_or_unknown_metadata_is_skipped(self):
         path = self.server()
         (path/'run.bat').unlink()

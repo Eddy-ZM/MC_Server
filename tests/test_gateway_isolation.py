@@ -268,7 +268,11 @@ $results | ConvertTo-Json -Compress
         self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
         self.assertEqual(json.loads(result.stdout),[1,0,0,0,0,0])
         complete=broker.read_text('utf-8')
-        self.assertIn('LoopbackExempt -is -p=',complete);self.assertNotIn('LoopbackExempt -a',complete)
+        self.assertIn('FwpmEngineOpen0',complete);self.assertIn('FwpmTransactionBegin0',complete)
+        self.assertIn('New-Object MinecraftInboundLease',complete)
+        self.assertNotIn('ProcessStartInfo',complete)
+        self.assertNotIn('NetworkIsolationSetAppContainerConfig',complete)
+        self.assertNotIn('LoopbackExempt -a',complete)
 
 
 if __name__=='__main__':unittest.main()

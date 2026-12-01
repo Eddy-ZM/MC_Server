@@ -259,8 +259,8 @@ def _grant_profile_access(api, sid_string, java, cwd):
 def prepare_server_profile(cwd, java=None):
     """Register an owner-selected server identity, without executing its content.
 
-    The privileged network broker must keep CheckNetIsolation -is -p=<sid>
-    alive for this profile. Do not add an outbound (-a) loopback exemption.
+    The privileged network broker must retain an inbound WFP lease for this
+    profile. Do not add an outbound (-a) loopback exemption.
     """
     config=_read_config()
     cwd=_plain_path(Path(cwd),SERVER_ROOT)
